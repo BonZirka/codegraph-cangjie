@@ -12,6 +12,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- Cangjie (仓颉) is now a supported language. `.cj` files parse with the vendored upstream [ide4cj/tree-sitter-cangjie](docs/grammars/tree-sitter-cangjie.md) grammar (98.1% clean parses on the cjls codebase — no patch, the same grammar Zed ships), and the graph covers classes, structs, interfaces, enums (with members), `type` aliases, `extend` blocks (the Rust-`impl` model — extend members attach to the extended type), primary and plain constructors, `prop` accessors, `operator func` declarations, `static`/visibility modifiers, and `@Macro` decorators. Cangjie's package-model imports resolve: `import a.b.c` qualifies member access (`c.foo()`), `import a.b.c.*` and `import a.b.{x as y}` bind names bare, files of the same package see each other's top-level names with no import at all, and `Widget().tuned()` / `Widget.make().tuned()` chains resolve through the same constructed-receiver inference Kotlin, Swift, Scala, and Dart get.
+
 
 ## [1.6.0] - 2026-08-26
 
