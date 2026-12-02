@@ -50,6 +50,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  cangjie: 'tree-sitter-cangjie.wasm',
 };
 
 /**
@@ -85,6 +86,9 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.hpp': 'cpp',
   '.hxx': 'cpp',
   '.cs': 'csharp',
+  // Cangjie (华为仓颉) — ide4cj/tree-sitter-cangjie is the upstream grammar
+  // (same one Zed and cangjie.nvim ship).
+  '.cj': 'cangjie',
   // ASP.NET Razor / Blazor markup — custom RazorExtractor (links @model/@inject/
   // component tags to their C# types; markup isn't a tree-sitter grammar).
   '.cshtml': 'razor',
@@ -271,6 +275,13 @@ export async function initGrammars(): Promise<void> {
  * nix-community/tree-sitter-nix @ 3d0173d (MIT) with tree-sitter-cli 0.25.10
  * (`generate` + `build --wasm`, ABI 15 — upstream's checked-in parser.c is
  * still ABI 13; all 54 upstream corpus tests pass on the regenerated parser).
+ * Cangjie: tree-sitter-wasms doesn't ship it; we vendor a wasm built from
+ * ide4cj/tree-sitter-cangjie @ 60e23b83a (MIT) with tree-sitter-cli 0.25.10
+ * `build --wasm --docker` (ABI 15, external scanner included — the grammar
+ * externalizes the statement terminator and string/interpolation/quote
+ * content tokens). The grammar carries `field()` names (name/parameters/body)
+ * on every declaration the extractor maps; see
+ * docs/grammars/tree-sitter-cangjie.md for provenance and rebuild steps.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from
@@ -290,7 +301,7 @@ export async function initGrammars(): Promise<void> {
  */
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
-  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'cangjie',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -682,6 +693,7 @@ export function getLanguageDisplayName(language: Language): string {
     objc: 'Objective-C',
     solidity: 'Solidity',
     nix: 'Nix',
+    cangjie: 'Cangjie',
     yaml: 'YAML',
     twig: 'Twig',
     xml: 'XML',

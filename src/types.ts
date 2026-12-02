@@ -106,6 +106,7 @@ export const LANGUAGES = [
   'r',
   'solidity',
   'nix',
+  'cangjie',
   'yaml',
   'twig',
   'xml',
