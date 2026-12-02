@@ -1963,7 +1963,7 @@ export function matchFunctionRef(
   // locals colliding with same-named METHODS (docopt.py) — a candidate must
   // be an exact-name CLASS node here, and the extraction gate (same-file
   // class ∪ imports) plus unique-or-drop still apply. Methods stay excluded.
-  const bareClassOk = ref.language === 'python';
+  const bareClassOk = ref.language === 'python' || ref.language === 'cangjie';
 
   // Qualified member-pointer (`&Widget::on_click` → "Widget::on_click"):
   // resolve the member ON THAT SCOPE — exempt from bareFnOnly (the `&Cls::m`
@@ -23488,7 +23488,7 @@ export function matchScopedCallChain(
  * a `TFoo(x)` is a TYPECAST whose result is a `TFoo`, so `TFoo(x).method()` resolves
  * the method on `TFoo` — same shape, same validation.
  */
-const CONSTRUCTS_VIA_BARE_CALL = new Set(['kotlin', 'swift', 'scala', 'dart', 'pascal']);
+const CONSTRUCTS_VIA_BARE_CALL = new Set(['kotlin', 'swift', 'scala', 'dart', 'pascal', 'cangjie']);
 
 /**
  * Resolve a dotted chained call whose receiver is a static factory / fluent call —
@@ -25474,6 +25474,13 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w.]*)\\s*\\(`), // val lg = Logger(...)
         new RegExp(`\\b${r}\\b\\s*:\\s*([A-Z][\\w.]*)`), // val lg: Logger  / param
+      ];
+    case 'cangjie':
+      return [
+        // let lg = Logger(...) — cangjie constructs by class name (no `new`)
+        new RegExp(`\\blet\\s+${r}\\b\\s*=\\s*([A-Z][\\w.]*)\\s*\\(`),
+        // let lg: Logger — annotation or typed parameter; matches Kotlin/Swift
+        new RegExp(`\\b${r}\\b\\s*:\\s*([A-Z][\\w.]*)`),
       ];
     case 'csharp':
       return [
@@ -38916,7 +38923,8 @@ function matchReferenceInner(
     ref.language === 'scala' ||
     ref.language === 'dart' ||
     ref.language === 'objc' ||
-    ref.language === 'pascal'
+    ref.language === 'pascal' ||
+    ref.language === 'cangjie'
   ) {
     result = nmTimed('dottedChain', ref, () => matchDottedCallChain(ref, context));
     if (result) return result;
