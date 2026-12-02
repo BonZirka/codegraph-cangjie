@@ -41,6 +41,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
 
+### New Features
+- Cangjie (仓颉) is now a supported language. `.cj` files parse with the vendored upstream [ide4cj/tree-sitter-cangjie](docs/grammars/tree-sitter-cangjie.md) grammar (98.1% clean parses on the cjls codebase — no patch, the same grammar Zed ships), and the graph covers classes, structs, interfaces, enums (with members), `type` aliases, `extend` blocks (the Rust-`impl` model — extend members attach to the extended type), primary and plain constructors, `prop` accessors, `operator func` declarations, `static`/visibility modifiers, and `@Macro` decorators. Cangjie's package-model imports resolve: `import a.b.c` qualifies member access (`c.foo()`), `import a.b.c.*` and `import a.b.{x as y}` bind names bare, files of the same package see each other's top-level names with no import at all, and `Widget().tuned()` / `Widget.make().tuned()` chains resolve through the same constructed-receiver inference Kotlin, Swift, Scala, and Dart get.
 ### Fixes
 
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
@@ -1333,6 +1335,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A built-in method call such as `list.map()` or `cache.get()` on an untyped value no longer links to a same-named project method, and `this.#field.method()` resolves on the field's type. Thanks @bompus for the report and @danusha2345. (#1987)
 - Python and Go methods passed as values (`executor.submit(self.store.fetch)`) now appear in callers and impact results. Thanks @JosefAschauer. (#1820)
 - Methods called by a base class outside the index (React lifecycle methods, a stream's `_transform`, NestJS hooks) are no longer reported as dead code. Thanks @inth3shadows for the report and @danusha2345. (#1973)
+||||||| parent of 2795b947 (docs(grammars): cangjie provenance and parse-health census)
 
 ## [1.6.0] - 2026-08-26
 
