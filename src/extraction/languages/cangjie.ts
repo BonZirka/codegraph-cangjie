@@ -1,0 +1,321 @@
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import type { LanguageExtractor } from '../tree-sitter-types';
+
+/**
+ * Cangjie (仓颉, `.cj`) — the ide4cj/tree-sitter-cangjie grammar (the same one
+ * Zed and cangjie.nvim ship; vendored wasm, see docs/grammars/…).
+ *
+ * The grammar is field-friendly — every declaration carries `name`,
+ * `parameters`, `body` — so most of the config is the plain node-type map.
+ * The shapes worth calling out:
+ *
+ *   - Calls are NOT `call_expression`: a call is a `postfix_expression` whose
+ *     `suffix` field is a `call_suffix` (`f(1)`, `obj.m(1)`, `Pkg.T.m(1)`).
+ *     The trailing-lambda form `f() { x => … }` puts the lambda INSIDE the
+ *     call_suffix, so nested calls attribute to the right caller. The
+ *     cangjie branch in extractCall (tree-sitter.ts) reads base+suffix and
+ *     emits `receiver.member` / bare names.
+ *   - `class C <: Base & Iface` — supertypes are `super_or_interface` children
+ *     of the type header (handled in extractInheritance).
+ *   - `extend C { func m() {} }` — the Rust `impl` model: the extend emits no
+ *     node; its members are functions whose getReceiverType walks up to the
+ *     extend_definition, so `obj.m()` resolves against the extended type.
+ *   - Constructors: `init(…) {}` and the primary `C(…) { … }` (the class name
+ *     in field `class_name`, the body is NOT a block — resolveBody returns the
+ *     node itself so the body statements still walk).
+ *   - One node serves two scopes: `variable_declaration` is a local inside a
+ *     function/lambda body (visited, not extracted — the visitNode hook), a
+ *     `field` inside a class-like body (fieldTypes), and a variable/constant
+ *     at the top level.
+ *   - Soft modifiers (`public`/`private`/`protected`/`internal`/`abstract`/
+ *     `open`/`sealed`/`override`/`static`/`const`/`mut`/`unsafe`) all land in
+ *     one `modifiers` node, so getVisibility/isStatic/isConst read its text.
+ *     Default visibility is `internal` (the language's default access).
+ *   - `@Macro`-decorated declarations parse as `decorated_declaration`
+ *     wrappers; extractModifiers surfaces the macro names on the wrapped
+ *     node's decorators list (the arkts pattern).
+ *   - `operator func +` — named `operator +` so symbolic overloads are
+ *     findable (the C++ spelling).
+ */
+
+const NON_CLASS_RETURN_TYPES = new Set(['Unit', 'Nothing']);
+
+/** The text of every `modifiers` child of `node` concatenated ("" when none). */
+function modifierText(node: SyntaxNode): string {
+  let text = '';
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child?.type === 'modifiers') text += ' ' + child.text;
+  }
+  return text.trim();
+}
+
+/**
+ * The bare class name a chained `Foo.make().next()` could be called on —
+ * the declared return type unwrapped to its last segment. `Unit` /
+ * `Nothing` and non-simple types (lambdas, tuples, function types) yield
+ * undefined, as does an omitted return.
+ */
+function cangjieReturnType(node: SyntaxNode, source: string): string | undefined {
+  const returnType = getChildByField(node, 'return_type');
+  const type = returnType ? getChildByField(returnType, 'type') : null;
+  if (!type) return undefined;
+  const name = cangjieBaseTypeName(type, source);
+  if (!name || NON_CLASS_RETURN_TYPES.has(name)) return undefined;
+  return name;
+}
+
+/** The last `.`-segment of a type node's written name, when simple enough. */
+function cangjieBaseTypeName(typeNode: SyntaxNode, source: string): string | undefined {
+  const text = getNodeText(typeNode, source).trim();
+  const last = text.split('.').pop()?.trim();
+  if (!last || !/^[A-Za-z_]\w*$/.test(last)) return undefined;
+  return last;
+}
+
+/**
+ * True when a `variable_declaration` sits in executable code — a function
+ * body, constructor, getter/setter or lambda — i.e. it declares a LOCAL. The
+ * ancestor walk stops at class-like bodies (`declaration_body`), so a
+ * class-body `var` is a field, and the primary constructor's `{ … }` body
+ * (whose statements are direct children of `primary_init`, not a block)
+ * counts as executable via the primary_init itself.
+ */
+function isLocalDeclaration(node: SyntaxNode): boolean {
+  for (let p = node.parent; p; p = p.parent) {
+    const t = p.type;
+    if (t === 'block' || t === 'lambda_expression' || t === 'primary_init') return true;
+    if (t === 'declaration_body' || t === 'enum_body' || t === 'source_file') return false;
+  }
+  return false;
+}
+
+export const cangjieExtractor: LanguageExtractor = {
+  // `main_definition` is `func main` with the keyword as its name — resolveName
+  // supplies "main". `operator_function_definition` names `operator +`.
+  functionTypes: ['function_definition', 'operator_function_definition', 'main_definition'],
+  classTypes: ['class_definition'],
+  methodTypes: ['function_definition', 'operator_function_definition', 'init', 'primary_init'],
+  interfaceTypes: ['interface_definition'],
+  structTypes: ['struct_definition'],
+  enumTypes: ['enum_definition'],
+  // enum_body's constants ARE bare identifiers (the `enum_constant` field
+  // labels them without a wrapper node), so the member check matches the
+  // identifier children directly; payload types parse as non-identifier nodes
+  // and are ignored.
+  enumMemberTypes: ['identifier'],
+  typeAliasTypes: ['type_alias'],
+  importTypes: ['import_list'],
+  // Every postfix chain reaches extractCall; the cangjie branch there filters
+  // to the ones whose suffix is a call_suffix (member/index reads fall back).
+  callTypes: ['postfix_expression'],
+  variableTypes: ['variable_declaration'],
+  fieldTypes: ['variable_declaration'],
+  propertyTypes: ['property_definition'],
+
+  nameField: 'name',
+  bodyField: 'body',
+  paramsField: 'parameters',
+
+  resolveName: (node, source) => {
+    switch (node.type) {
+      case 'main_definition':
+        return 'main';
+      case 'init':
+        return 'init';
+      case 'primary_init': {
+        // The primary constructor's name is the class name — the `class_name`
+        // child carries no field label here (the `name` field exists only on
+        // class_definition's type header), so find it by type.
+        const nameNode = node.namedChildren.find((c) => c.type === 'class_name');
+        return nameNode ? getNodeText(nameNode, source) : undefined;
+      }
+      case 'operator_function_definition': {
+        // `operator func +` — the `name` field is the bare operator token;
+        // spell it `operator +` (the conventional, searchable form).
+        const nameNode = getChildByField(node, 'name');
+        const op = nameNode ? getNodeText(nameNode, source) : '';
+        return op ? `operator ${op}` : undefined;
+      }
+      default:
+        return undefined;
+    }
+  },
+
+  // `Foo(…) { … }` — the primary constructor's body is not a `block` node
+  // (statements are direct children), so return the node itself to keep the
+  // body's statements walking under the constructor's scope.
+  // `main() { … }` — the grammar leaves main's block unlabeled, so find it by
+  // type. Everything else uses the `body` field.
+  resolveBody: (node) => {
+    if (node.type === 'primary_init') return node;
+    if (node.type === 'main_definition') {
+      return node.namedChildren.find((c) => c.type === 'block') ?? null;
+    }
+    return null;
+  },
+
+  getReturnType: cangjieReturnType,
+
+  getSignature: (node, source) => {
+    if (node.type === 'primary_init') {
+      const params = node.namedChildren.find((c) => c.type === 'primary_init_parameter_list');
+      return params ? getNodeText(params, source) : undefined;
+    }
+    const params = getChildByField(node, 'parameters');
+    if (!params) return undefined;
+    const returnType = getChildByField(node, 'return_type');
+    let sig = getNodeText(params, source);
+    if (returnType) sig += ': ' + getNodeText(returnType, source).replace(/^:\s*/, '');
+    return sig;
+  },
+
+  getVisibility: (node) => {
+    const text = modifierText(node);
+    if (text.includes('public')) return 'public';
+    if (text.includes('private')) return 'private';
+    if (text.includes('protected')) return 'protected';
+    // Cangjie's default access (and the explicit `internal`) is module-wide,
+    // which for a project-local index is the same as public-in-project.
+    return 'internal';
+  },
+
+  isStatic: (node) => modifierText(node).includes('static'),
+
+  isConst: (node) => {
+    // `let | var | const` is an anonymous token after any `modifiers`.
+    for (let i = 0; i < node.childCount; i++) {
+      const child = node.child(i);
+      if (!child) continue;
+      if (child.type === 'modifiers') continue;
+      return child.text === 'const';
+    }
+    return false;
+  },
+
+  // `internal` (the default) is visible project-wide — everything but
+  // private/protected is a cross-file candidate.
+  isExported: (node) => {
+    const visibility = modifierText(node);
+    return !visibility.includes('private') && !visibility.includes('protected');
+  },
+
+  // `@Macro`-decorated declarations: the `decorated_declaration` wrapper holds
+  // the macro_decorator children, and a few rules take them inline (enum
+  // constants, parameters) — surface the macro names on the node's decorators
+  // list, the arkts collectDecoratorNames pattern.
+  extractModifiers: (node) => {
+    const names: string[] = [];
+    const collect = (n: SyntaxNode) => {
+      for (let i = 0; i < n.namedChildCount; i++) {
+        const child = n.namedChild(i);
+        if (child?.type !== 'macro_decorator') continue;
+        const macroName = child.namedChildren.find((c) => c.type === 'macro_name');
+        if (macroName) names.push(macroName.text);
+      }
+    };
+    // Direct inline decorators (if any).
+    collect(node);
+    // The wrapper case — `decorated_declaration(macro_decorator…, decl)`.
+    const parent = node.parent;
+    if (parent?.type === 'decorated_declaration') collect(parent);
+    return names.length > 0 ? names : undefined;
+  },
+
+  // One node, three scopes. A local (function/lambda/primary-init body) walks
+  // its initializer but creates no node. A top-level `let/var/const` becomes a
+  // variable/constant node here — the core's generic variable path expects a
+  // bare `identifier` child, but cangjie wraps the name in `variable_name`.
+  // A class-body declaration falls through to the fieldTypes ladder.
+  visitNode: (node, ctx) => {
+    if (node.type !== 'variable_declaration') return false;
+    if (isLocalDeclaration(node)) {
+      for (let i = 0; i < node.namedChildCount; i++) {
+        const child = node.namedChild(i);
+        if (child) ctx.visitNode(child);
+      }
+      return true;
+    }
+    for (let p = node.parent; p; p = p.parent) {
+      if (p.type === 'declaration_body' || p.type === 'enum_body') return false; // a field
+      if (p.type === 'source_file') break;
+    }
+    const nameNode = getChildByField(node, 'name');
+    const name = nameNode ? getNodeText(nameNode, ctx.source) : '';
+    if (name && /^[A-Za-z_]\w*$/.test(name)) {
+      // `let | var | const` is an anonymous token after any `modifiers`.
+      let isConst = false;
+      for (let i = 0; i < node.childCount; i++) {
+        const child = node.child(i);
+        if (!child) continue;
+        if (child.type === 'modifiers') continue;
+        isConst = child.text === 'const';
+        break;
+      }
+      const typeNode = getChildByField(node, 'type');
+      const varNode = ctx.createNode(isConst ? 'constant' : 'variable', name, node, {
+        signature: typeNode ? getNodeText(typeNode, ctx.source) : undefined,
+      });
+      if (varNode) {
+        ctx.pushScope(varNode.id);
+        for (let i = 0; i < node.namedChildCount; i++) {
+          const child = node.namedChild(i);
+          if (child) ctx.visitNode(child);
+        }
+        ctx.popScope();
+      }
+    } else {
+      // Destructuring patterns (`let (a, b) = …`) — no node, but the
+      // initializer still walks.
+      for (let i = 0; i < node.namedChildCount; i++) {
+        const child = node.namedChild(i);
+        if (child) ctx.visitNode(child);
+      }
+    }
+    return true;
+  },
+
+  // `extend C { func m() }` — the Rust impl model: the member's receiver is
+  // the extended type, so `obj.m()` resolves against C's method set.
+  getReceiverType: (node, source) => {
+    for (let p = node.parent; p; p = p.parent) {
+      if (p.type === 'extend_definition') {
+        const extendType = p.namedChildren.find((c) => c.type === 'extend_type');
+        const typeName = extendType?.namedChildren.find((c) =>
+          c.type === 'type_name' || c.type === 'scoped_identifier' || c.type === 'identifier',
+        );
+        return typeName ? cangjieBaseTypeName(typeName, source) : undefined;
+      }
+    }
+    return undefined;
+  },
+
+  packageTypes: ['package_declaration'],
+  extractPackage: (node, source) => {
+    const nameNode = getChildByField(node, 'package_name');
+    return nameNode ? getNodeText(nameNode, source) : null;
+  },
+
+  // `import a.b.c` | `import a.b.*` | `import a.b.{x as y}` — every form has a
+  // `package_name` field (directly on the import_list, or on its package_full /
+  // sub_group_of_package child); the module is that package path, star and
+  // group suffixes stripped.
+  extractImport: (node, source) => {
+    const first = node.namedChild(0);
+    let nameNode =
+      getChildByField(node, 'package_name') ??
+      (first ? getChildByField(first, 'package_name') : null);
+    if (!nameNode && first?.type === 'package_group') {
+      // A bare group `import {x, y}` (no package prefix) — resolve by the
+      // first member's package name, if any.
+      const member = first.namedChild(0);
+      nameNode = member ? getChildByField(member, 'package_name') : null;
+    }
+    if (!nameNode) return null;
+    const moduleName = getNodeText(nameNode, source).replace(/\.\*$/, '');
+    if (!moduleName) return null;
+    const importText = getNodeText(node, source).trim();
+    return { moduleName, signature: importText };
+  },
+};

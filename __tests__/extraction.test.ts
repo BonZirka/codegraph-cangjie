@@ -14609,3 +14609,98 @@ describe('C++ COM interface declarations (#1519)', () => {
     expect(Buffer.byteLength(expected)).toBe(Buffer.byteLength(source));
   });
 });
+
+describe('Cangjie Extraction', () => {
+  it('reports Cangjie as supported', () => {
+    expect(isLanguageSupported('cangjie')).toBe(true);
+    expect(getSupportedLanguages()).toContain('cangjie');
+  });
+
+  it('extracts declarations, members and visibility', () => {
+    const code = [
+      'package a.b',
+      '',
+      'import std.math.*',
+      'import a.b.c',
+      '',
+      'class Foo <: Base & Iface {',
+      '    var x: Int64 = 0',
+      '    static var s: Int64 = 2',
+      '    prop z: Int64 { get() { z } }',
+      '    public func m(a: Int64): Int64 { helper(a) }',
+      '    init(a: Int64) {}',
+      '    Foo(let k: Int64) { helper(k) }',
+      '    private func hidden() {}',
+      '}',
+      '',
+      'struct S { let a: Int64 }',
+      'interface I { prop p: Int64 }',
+      'enum Color { Red | Green }',
+      'type Alias = Int64',
+      'extend Foo { func ext(): Int64 { 1 } }',
+      'func helper(a: Int64): Int64 { a }',
+      'const MAX: Int64 = 9',
+      'operator func +(l: Int64, r: Int64): Int64 { l }',
+      '',
+      '@Deprecated',
+      'func dec() {}',
+      '',
+      'main() {',
+      '    let local = 1',
+      '}',
+    ].join('\n');
+    const result = extractFromSource('src/main.cj', code);
+    const names = (kind: string) =>
+      result.nodes.filter((n) => n.kind === kind).map((n) => n.name).sort();
+    expect(names('class')).toEqual(['Foo']);
+    expect(names('struct')).toEqual(['S']);
+    expect(names('interface')).toEqual(['I']);
+    expect(names('enum')).toEqual(['Color']);
+    expect(names('enum_member')).toEqual(['Green', 'Red']);
+    expect(names('type_alias')).toEqual(['Alias']);
+    expect(names('function')).toEqual(['dec', 'helper', 'main', 'operator +']);
+    expect(names('method')).toEqual(['Foo', 'ext', 'hidden', 'init', 'm']);
+    expect(names('field')).toEqual(['a', 's', 'x']);
+    expect(names('property')).toEqual(['p', 'z']);
+    expect(names('constant')).toEqual(['MAX']);
+    // Locals are not nodes — `let local` inside main() stays invisible.
+    expect(names('variable')).toEqual([]);
+    expect(names('namespace')).toEqual(['a.b']);
+    expect(names('import').sort()).toEqual(['a.b.c', 'std.math']);
+
+    const foo = result.nodes.find((n) => n.kind === 'class' && n.name === 'Foo');
+    expect(foo?.visibility).toBe('internal'); // cangjie's default access
+    expect(result.nodes.find((n) => n.kind === 'method' && n.name === 'hidden')?.visibility).toBe('private');
+    expect(result.nodes.find((n) => n.kind === 'field' && n.name === 's')?.isStatic).toBe(true);
+    expect(result.nodes.find((n) => n.kind === 'method' && n.name === 'm')?.visibility).toBe('public');
+    expect(result.nodes.find((n) => n.kind === 'function' && n.name === 'dec')?.decorators).toContain('Deprecated');
+    expect(result.nodes.find((n) => n.kind === 'function' && n.name === 'helper')?.signature).toBe('(a: Int64): Int64');
+  });
+
+  it('extracts calls with receivers, trailing lambdas and extends', () => {
+    const code = [
+      'package a.b',
+      '',
+      'class Foo { func m(a: Int64): Int64 { a } }',
+      '',
+      'func helper(f: (Int64): Int64): Int64 { 1 }',
+      '',
+      'main() {',
+      '    let v = Foo()',
+      '    let w = v.m(2)',
+      '    let x = this.m(3)',
+      '    let y = helper(2) { x => x }',
+      '    let c = Color.Red',
+      '}',
+    ].join('\n');
+    const result = extractFromSource('src/main.cj', code);
+    const calls = result.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls')
+      .map((r) => r.referenceName);
+    expect(calls).toContain('Foo'); // constructor call by class name
+    expect(calls).toContain('v.m');
+    expect(calls).toContain('m'); // this.m() — implicit self
+    expect(calls).toContain('helper'); // trailing-lambda call still a call
+    expect(calls).not.toContain('Color.Red'); // a member read, not a call
+  });
+});

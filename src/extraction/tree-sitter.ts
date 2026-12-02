@@ -961,7 +961,7 @@ export class TreeSitterExtractor {
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
-  private static readonly VALUE_REF_LANGS = new Set<string>(['typescript', 'javascript', 'tsx', 'jsx', 'arkts', 'go', 'python', 'rust', 'ruby', 'c', 'java', 'csharp', 'php', 'scala', 'kotlin', 'swift', 'dart', 'pascal']);
+  private static readonly VALUE_REF_LANGS = new Set<string>(['typescript', 'javascript', 'tsx', 'jsx', 'arkts', 'go', 'python', 'rust', 'ruby', 'c', 'java', 'csharp', 'php', 'scala', 'kotlin', 'swift', 'dart', 'pascal', 'cangjie']);
   private static readonly MAX_VALUE_REF_NODES = 20_000;
   private readonly valueRefsEnabled = process.env.CODEGRAPH_VALUE_REFS !== '0';
   private fileScopeValues = new Map<string, string>();
@@ -6243,6 +6243,125 @@ export class TreeSitterExtractor {
       return;
     }
 
+    // Cangjie: a call is a `postfix_expression` whose `suffix` field is a
+    // call_suffix — `f(1)`, `obj.m(1)`, `Pkg.T.m(1)`, and the trailing-lambda
+    // form `f() { … }` (the lambda sits INSIDE the call_suffix, so the walker
+    // attributes its calls to the same caller; nested calls in the arguments
+    // walk too). Member reads (`Color.Red`), index access and `?.` have a
+    // different suffix node and return early — they are not calls. `Int64(x)`
+    // conversions parse as a distinct type_conversion_expression and never get
+    // here; `spawn { … }` is not a call either.
+    //
+    // Two grammar quirks the shapes below absorb: a bare callee/identifier is
+    // wrapped in a FIELDLESS postfix_expression (the plain-_primary_expression
+    // production has no base/suffix fields), and `obj?.m(1)` puts BOTH the
+    // member and the call inside one quest_access suffix.
+    if (this.language === 'cangjie' && node.type === 'postfix_expression') {
+      const suffix = getChildByField(node, 'suffix');
+      if (!suffix) return;
+      // `obj?.m(1)` → quest_access(field_access, call_suffix)
+      const isQuestCall =
+        suffix.type === 'quest_access' &&
+        suffix.namedChildren.some((c: SyntaxNode) => c.type === 'call_suffix');
+      if (suffix.type !== 'call_suffix' && !isQuestCall) return;
+      // Unwrap the fieldless postfix wrapper around a bare identifier.
+      const unwrap = (n: SyntaxNode | null): SyntaxNode | null =>
+        n && n.type === 'postfix_expression' && n.namedChildCount === 1
+          ? (n.namedChild(0) ?? n)
+          : n;
+      const base = unwrap(getChildByField(node, 'base'));
+      if (!base) return;
+
+      let calleeName = '';
+      if (base.type === 'identifier' || base.type === 'package_identifier') {
+        // Bare call: `f(…)` — or a constructor call `Foo(…)`, which resolution
+        // treats Python-style (a bare name may target the class node).
+        calleeName = getNodeText(base, this.source);
+      } else if (base.type === 'postfix_expression') {
+        // `obj.m(…)`: the receiver's suffix holds the member (`field_access`
+        // for `.` — its identifier child; `scope_resolution` for `::`).
+        const member = getChildByField(base, 'suffix');
+        const receiver = unwrap(getChildByField(base, 'base'));
+        const memberNameNode =
+          member && (member.type === 'field_access' || member.type === 'scope_resolution')
+            ? member
+            : isQuestCall
+              ? suffix.namedChildren.find((c: SyntaxNode) => c.type === 'field_access')
+              : null;
+        const memberName = memberNameNode
+          ? memberNameNode.namedChildren.find((c: SyntaxNode) => c.type === 'identifier')
+          : null;
+        const name = memberName ? getNodeText(memberName, this.source) : '';
+          if (name) {
+            if (receiver?.type === 'this_super_expression') {
+              // `this.m()` / `super.m()` — implicit self; the bare name resolves
+              // in the enclosing class's scope.
+              calleeName = name;
+            } else if (receiver?.type === 'identifier') {
+              calleeName = `${getNodeText(receiver, this.source)}.${name}`;
+            } else if (
+              receiver?.type === 'postfix_expression' &&
+              getChildByField(receiver, 'suffix')?.type === 'call_suffix'
+            ) {
+              // A CONSTRUCTED or fluent receiver: `Widget().tuned()` /
+              // `Widget.make().tuned()`. When the inner call resolves to a
+              // capitalized bare name (the constructor form) or a capitalized
+              // class + one member (the static-factory form), encode
+              // `Widget().tuned` / `Widget.make().tuned` — the
+              // matchDottedCallChain forms (CONSTRUCTS_VIA_BARE_CALL family:
+              // Kotlin/Swift/Scala/Dart) that infer the receiver as the
+              // constructed class (or what the factory returns) and validate
+              // the method on it. Instance chains (`obj.m().n()`) keep the
+              // bare member name, exactly as the lowercase-receiver
+              // Java/Kotlin chains do.
+              const innerBase = unwrap(getChildByField(receiver, 'base'));
+              let innerText: string | null = null;
+              if (
+                innerBase?.type === 'identifier' &&
+                /^[A-Z]/.test(getNodeText(innerBase, this.source))
+              ) {
+                innerText = getNodeText(innerBase, this.source);
+              } else if (innerBase?.type === 'postfix_expression') {
+                const factoryReceiver = unwrap(getChildByField(innerBase, 'base'));
+                const factoryMember = getChildByField(innerBase, 'suffix');
+                if (
+                  factoryReceiver?.type === 'identifier' &&
+                  /^[A-Z]/.test(getNodeText(factoryReceiver, this.source)) &&
+                  factoryMember?.type === 'field_access'
+                ) {
+                  const memberName2 = factoryMember.namedChildren.find(
+                    (c: SyntaxNode) => c.type === 'identifier',
+                  );
+                  if (memberName2) {
+                    innerText = `${getNodeText(factoryReceiver, this.source)}.${getNodeText(memberName2, this.source)}`;
+                  }
+                }
+              }
+              calleeName = innerText ? `${innerText}().${name}` : name;
+            } else {
+              // A longer chain (`a.b.m()`, `obj.m().n()`) or a package-qualified
+              // path — drop the receiver and keep the member name, which
+              // resolves when unambiguous (same policy as the one-dot
+              // receiver regex: multi-dot receivers are not matched).
+              calleeName = name;
+            }
+          }
+        // A non-member receiver (call result, index, parenthesized) has no
+        // static name to link — the walker still descends into its children.
+      }
+
+      if (calleeName) {
+        this.unresolvedReferences.push({
+          fromNodeId: callerId,
+          referenceName: calleeName,
+          referenceKind: 'calls',
+          line: node.startPosition.row + 1,
+          column: node.startPosition.column,
+        });
+      }
+      return;
+    }
+
     // Ruby `call` nodes use `receiver` + `method` fields (tree-sitter-ruby), not
     // the `object`/`name`/`function` fields the branches below expect — so
     // without this they fell through to the generic path, which took the
@@ -8650,7 +8769,11 @@ export class TreeSitterExtractor {
         child.type === 'extends_clause' ||
         child.type === 'superclass' ||
         child.type === 'base_clause' || // PHP class extends
-        child.type === 'extends_interfaces' // Java interface extends
+        child.type === 'extends_interfaces' || // Java interface extends
+        // Cangjie `class C <: Base & Iface` — each supertype is its own
+        // super_or_interface child of the type header; the generic path below
+        // reads its first named child (the type node) as the target.
+        child.type === 'super_or_interface'
       ) {
         // Scala: `extends A[X] with B with C` packs EVERY supertype into the
         // one extends_clause (separated by `with`), each a `generic_type` /
