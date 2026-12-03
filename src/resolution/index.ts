@@ -841,7 +841,11 @@ export class ReferenceResolver {
     for (const imp of imports) {
       if (
         imp.localName === ref.referenceName ||
-        ref.referenceName.startsWith(imp.localName + '.')
+        ref.referenceName.startsWith(imp.localName + '.') ||
+        // A cangjie glob import (`import pkg.*`) potentially brings ANY name —
+        // including re-export aliases no declaration spells (N32) — so it
+        // vouches for the existence check wholesale.
+        imp.localName === '*'
       ) {
         return true;
       }
@@ -1013,6 +1017,15 @@ export class ReferenceResolver {
     if (nameResult) {
       const target = this.queries.getNodeById(nameResult.targetNodeId);
       if (ref.language === 'nix') {
+        if (!target || target.filePath !== ref.filePath) {
+          nameResult = null;
+        }
+      } else if (ref.language === 'cangjie' && !ref.referenceName.includes('.')) {
+        // Cangjie likewise has no ambient cross-file namespace — a bare name
+        // binds through package scope and imports (resolveViaImport above),
+        // so a cross-file name match would defeat the private/same-package
+        // rules the import path enforces (N13/N33). Receiver-qualified refs
+        // (`obj.m()`, resolved by receiver-type inference) keep name-matching.
         if (!target || target.filePath !== ref.filePath) {
           nameResult = null;
         }

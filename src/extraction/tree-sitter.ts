@@ -5400,6 +5400,35 @@ export class TreeSitterExtractor {
         }
       }
 
+      // Cangjie enum-constructor uses in patterns: `case Red(x)`,
+      // `case Color.Green`, and the bare `case Red` — which the grammar
+      // parses as a var_binding_pattern because it cannot tell a constructor
+      // from a fresh binding. The ref is emitted either way and RESOLUTION
+      // reclassifies it, exactly as cjls's lookUp does: a visible constructor
+      // makes it a ctor use; a name nothing declares (a real fresh binding)
+      // leaves a dead ref, which costs nothing. A bare `Color.Red` member
+      // read stays reference-free (the tree cannot tell a property from a
+      // ctor there — ADR-0105's split).
+      if (
+        this.language === 'cangjie' &&
+        (nodeType === 'enum_constructor' || nodeType === 'case_pattern') &&
+        this.nodeStack.length > 0
+      ) {
+        const ctorNode =
+          nodeType === 'enum_constructor'
+            ? node
+            : node.namedChildren.find((c: SyntaxNode) => c.type === 'var_binding_pattern');
+        if (ctorNode) {
+          this.unresolvedReferences.push({
+            fromNodeId: this.nodeStack[this.nodeStack.length - 1]!,
+            referenceName: getNodeText(ctorNode, this.source),
+            referenceKind: 'references',
+            line: ctorNode.startPosition.row + 1,
+            column: ctorNode.startPosition.column,
+          });
+        }
+      }
+
       // Static-member / value-read: `Enum.value`, `Type.CONST`, `Foo::BAR`.
       this.extractStaticMemberRef(node);
 
