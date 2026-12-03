@@ -199,3 +199,204 @@ describe('Cangjie constructed/factory chain resolution', () => {
     await cg.close();
   });
 });
+
+/**
+ * Parity with cjls's own import-resolution corpus (modules/loupe/src/hir/
+ * imports_test.cj) — the rules the language server pins, N-numbered against
+ * the spec: package-vs-name paths (N30), aliases (N6/N8), enum constructors
+ * riding their enum only (N38/N44), re-export levels and chains (N11/N28/
+ * N29/N32/N37), own-name shadowing and ambiguity (N13/N33).
+ */
+describe('Cangjie import semantics (cjls imports_test parity)', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  function writeProject(files: Record<string, string>): void {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cangjie-'));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+  }
+
+  async function indexOfProject() {
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    return cg;
+  }
+
+  const callersOf = (cg: CodeGraph, kind: string, name: string) => {
+    const node = cg.getNodesByKind(kind as never).find((n) => n.name === name);
+    expect(node).toBeDefined();
+    return cg.getCallers(node!.id).map((c) => c.node.name);
+  };
+
+  it('N8: a package imported under an alias is brought as the alias', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic func foo(): Int64 { 1 }\n',
+      'src/c/d/User.cj': 'package c.d\n\nimport a.b as z\n\nmain() { let x = z.foo() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'function', 'foo')).toContain('main');
+    await cg.close();
+  });
+
+  it('N30: a path is a package before it is a declaration', async () => {
+    writeProject({
+      // package m.p.q exists AND m.p declares `q` — the package wins.
+      'src/p/q/q.cj': 'package m.p.q\n\npublic func f(): Int64 { 2 }\n',
+      'src/p/p.cj': 'package m.p\n\npublic func q(): Int64 { 1 }\n',
+      'src/main.cj': 'package m\n\nimport m.p.q\n\nmain() { let x = q.f() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'function', 'f')).toContain('main');
+    await cg.close();
+  });
+
+  it('N38: an enum constructor is not imported by its name', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic enum Color { | Red | Green }\n',
+      'src/main.cj': 'package m\n\nimport a.b.Red\n\nmain() { let c = Red }\n',
+    });
+    const cg = await indexOfProject();
+    const red = cg.getNodesByKind('enum_member' as never).find((n) => n.name === 'Red');
+    expect(red).toBeDefined();
+    // cjls: 'Red' is not accessible in package 'a.b' — ctors come only with
+    // their enum. No edge rather than a wrong one.
+    expect(cg.getCallers(red!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N44/N73: a glob brings the enum constructors with their enum', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic enum Color { | Red | Green }\n',
+      'src/main.cj': [
+        'package m',
+        '',
+        'import a.b.*',
+        '',
+        'main() {',
+        '    let c = Color.Red',
+        '    match (c) { case Red => 0 }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'enum_member', 'Red')).toContain('main');
+    await cg.close();
+  });
+
+  it('N28: re-exports chain across packages', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X\n',
+      'src/c/c.cj': 'package m.c\n\npublic import m.b.X\n',
+      'src/main.cj': 'package m\n\nimport m.c.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'class', 'X')).toContain('main');
+    await cg.close();
+  });
+
+  it('N11: a plain import is not re-exported', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\nimport m.a.X\n',
+      'src/main.cj': 'package m\n\nimport m.b.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    const x = cg.getNodesByKind('class' as never).find((n) => n.name === 'X');
+    expect(x).toBeDefined();
+    expect(cg.getCallers(x!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N29: a glob brings what the package re-exports', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.*\n\npublic class Y {}\n',
+      'src/main.cj': [
+        'package m',
+        '',
+        'import m.b.*',
+        '',
+        'main() {',
+        '    let x = X()',
+        '    let y = Y()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'class', 'X')).toContain('main');
+    expect(callersOf(cg, 'class', 'Y')).toContain('main');
+    await cg.close();
+  });
+
+  it('N32: a re-export under an alias exports the alias, not the original name', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X as Y\n',
+      'src/main.cj': [
+        'package m',
+        '',
+        'import m.b.*',
+        '',
+        'main() {',
+        '    let y = Y()',
+        '    let x = X()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'class', 'X')).toContain('main'); // via Y only
+    // X itself is not exported by m.b — the bare X in main stays unresolved.
+    const xCallers = callersOf(cg, 'class', 'X');
+    expect(xCallers).toEqual(['main']);
+    const y = cg.getNodesByKind('class' as never).filter((n) => n.name === 'Y');
+    expect(y).toEqual([]); // no class named Y — the alias binds X's node
+    await cg.close();
+  });
+
+  it('N37: a re-export narrower than the declaration brings nothing', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\nclass X {}\n', // internal
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X\n',
+      'src/main.cj': 'package m\n\nimport m.b.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    const x = cg.getNodesByKind('class' as never).find((n) => n.name === 'X');
+    expect(x).toBeDefined();
+    expect(cg.getCallers(x!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N33: a package that both declares and re-exports a name is ambiguous at the use', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X\n\npublic class X {}\n',
+      'src/main.cj': 'package m\n\nimport m.b.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    const xs = cg.getNodesByKind('class' as never).filter((n) => n.name === 'X');
+    expect(xs).toHaveLength(2);
+    // cjls: Resolution.Ambiguous — no edge rather than an arbitrary one.
+    for (const x of xs) expect(cg.getCallers(x.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N13: a private declaration is visible from its own file alone', async () => {
+    writeProject({
+      'src/a/One.cj': 'package m.a\n\nprivate func secret(): Int64 { 1 }\n\nfunc use(): Int64 { secret() }\n',
+      'src/a/Two.cj': 'package m.a\n\nmain() { let x = secret() }\n',
+    });
+    const cg = await indexOfProject();
+    const callers = callersOf(cg, 'function', 'secret');
+    expect(callers).toContain('use'); // own file sees it
+    expect(callers).not.toContain('main'); // a sibling file does not
+    await cg.close();
+  });
+});

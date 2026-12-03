@@ -228,7 +228,35 @@ export const cangjieExtractor: LanguageExtractor = {
   // variable/constant node here — the core's generic variable path expects a
   // bare `identifier` child, but cangjie wraps the name in `variable_name`.
   // A class-body declaration falls through to the fieldTypes ladder.
+  // An enum CONSTRUCTOR reference (`case Red(x)`, `case Color.Green`,
+  // `let Green(y) <- c` — the grammar only mints enum_constructor nodes in
+  // pattern positions), unlike a bare `Color.Red` member read, which stays
+  // reference-free (the tree cannot tell a property from a ctor there).
+  // A BARE case pattern (`case Red`) parses as a var_binding_pattern — the
+  // grammar cannot tell a constructor from a fresh binding, so the reference
+  // is emitted anyway and RESOLUTION reclassifies it, exactly as cjls's
+  // lookUp does: a visible constructor makes it a ctor use; a name nothing
+  // declares (a real fresh binding) leaves a dead ref, which costs nothing.
   visitNode: (node, ctx) => {
+    if (node.type === 'enum_constructor' || node.type === 'case_pattern') {
+      const caller = ctx.nodeStack[ctx.nodeStack.length - 1];
+      if (caller) {
+        const nameNode =
+          node.type === 'enum_constructor'
+            ? node
+            : node.namedChildren.find((c) => c.type === 'var_binding_pattern');
+        if (nameNode) {
+          ctx.addUnresolvedReference({
+            fromNodeId: caller,
+            referenceName: getNodeText(nameNode, ctx.source),
+            referenceKind: 'references',
+            line: nameNode.startPosition.row + 1,
+            column: nameNode.startPosition.column,
+          });
+        }
+      }
+      return false;
+    }
     if (node.type !== 'variable_declaration') return false;
     if (isLocalDeclaration(node)) {
       for (let i = 0; i < node.namedChildCount; i++) {

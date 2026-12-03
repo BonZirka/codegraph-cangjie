@@ -490,6 +490,12 @@ export interface ImportMapping {
   isNamespace: boolean;
   /** Resolved file path (if local) */
   resolvedPath?: string;
+  /**
+   * The import's own visibility level when the language has one (cangjie:
+   * `public`/`internal`/`protected`/`private import` — the re-export level,
+   * N11/N37). Absent for languages without leveled imports.
+   */
+  level?: string;
 }
 
 /**

@@ -2788,12 +2788,17 @@ function extractJavaImports(content: string): ImportMapping[] {
 
 /**
  * Extract Cangjie import mappings. The forms (no statement terminators —
- * newline-delimited, comments can precede them on a line):
- *   import a.b.c            — package qualifier: `c.foo()` / `c.Foo` afterwards
- *   import a.b.c.*          — star: every top-level name of package a.b.c, bare
- *   import a.b.{x, y as z}  — named bindings from package a.b, bare
- * The mapping's `source` is the imported PACKAGE path (dotted); resolution
- * turns it into the set of files whose `package` declaration spells it.
+ * newline-delimited, an optional visibility modifier, comments can precede
+ * them on a line):
+ *   import a.b.c            — package qualifier `c`, or (when no such package
+ *                             exists) a single name `c` of package a.b (N30)
+ *   import a.b.c as d       — the same two readings, bound under d (N7/N8, N5/N6)
+ *   import a.b.c.*          — star: every top-level name of package a.b.c (N10)
+ *   import a.b.{x, y as z}  — named bindings from package a.b (N5, N6)
+ * `level` records the import's own visibility — a non-private import is a
+ * RE-EXPORT (N11): what it brings joins its package's exports at that level.
+ * Package-vs-name disambiguation happens at resolve time (it needs the
+ * package index); the mapping carries the full path and the binding name.
  */
 function extractCangjieImports(content: string): ImportMapping[] {
   const mappings: ImportMapping[] = [];
@@ -2801,33 +2806,46 @@ function extractCangjieImports(content: string): ImportMapping[] {
   const stripped = content
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
-  const re = /^[ \t]*import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\.\s*\*|\.\s*\{[^}]*\})?[ \t]*$/gm;
+  const re =
+    /^[ \t]*(?:(public|internal|protected|private)[ \t]+)?import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\.\s*\*|\.\s*\{[^}]*\}|[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t]*$/gm;
   let match: RegExpExecArray | null;
   while ((match = re.exec(stripped)) !== null) {
-    const source = match[1]!;
-    const tail = match[2];
+    const level = match[1] ?? 'private';
+    const source = match[2]!;
+    const tail = match[3]?.trim();
     if (!tail) {
-      // `import a.b.c` — the last segment qualifies member access.
-      const localName = source.split('.').pop()!;
+      // Package qualifier under its last segment — or, when that path names
+      // no package, the last segment as a plain name of the parent package.
       mappings.push({
-        localName,
+        localName: source.split('.').pop()!,
         exportedName: '*',
         source,
         isDefault: false,
         isNamespace: true,
+        level,
       });
-    } else if (tail.includes('*')) {
-      // `import a.b.c.*` — star import of every top-level name.
+    } else if (tail === '.*' || tail === '. *') {
       mappings.push({
         localName: '*',
         exportedName: '*',
         source,
         isDefault: false,
         isNamespace: true,
+        level,
+      });
+    } else if (tail.startsWith('as')) {
+      const alias = tail.split(/\s+/)[1]!;
+      mappings.push({
+        localName: alias,
+        exportedName: '*',
+        source,
+        isDefault: false,
+        isNamespace: true,
+        level,
       });
     } else {
-      // `import a.b.{x as y, z}` — named bindings (an alias renames locally).
-      const body = tail.replace(/^[^{{]*{|[}]*$/g, '');
+      // `.{x, y as z}` — named bindings (an alias renames locally, N6).
+      const body = tail.replace(/^[^{]*\{/, '').replace(/\}$/, '');
       for (const spec of body.split(',')) {
         const trimmed = spec.trim();
         if (!trimmed) continue;
@@ -2839,6 +2857,7 @@ function extractCangjieImports(content: string): ImportMapping[] {
             source,
             isDefault: false,
             isNamespace: false,
+            level,
           });
         } else if (/^\w+$/.test(trimmed)) {
           mappings.push({
@@ -2847,6 +2866,7 @@ function extractCangjieImports(content: string): ImportMapping[] {
             source,
             isDefault: false,
             isNamespace: false,
+            level,
           });
         }
       }
@@ -4707,6 +4727,38 @@ function resolveJavaImportedReference(
 }
 
 /**
+ * Cangjie visibility ranks (the cjls semantics): an import may never WIDEN a
+ * declaration — `public import` of an `internal` one brings nothing (N37).
+ */
+const CANGJIE_VISIBILITY_RANK: Record<string, number> = {
+  private: 0,
+  internal: 1,
+  protected: 2,
+  public: 3,
+};
+
+/** The node kinds that sit in a package's (or file's) name scope. */
+const CANGJIE_SCOPE_KINDS = new Set([
+  'function',
+  'class',
+  'struct',
+  'interface',
+  'enum',
+  'type_alias',
+  'variable',
+  'constant',
+  // Enum constructors ride their enum into every scope that sees the enum
+  // (N44); bare names have package scope (N73).
+  'enum_member',
+]);
+
+/** One scoped name: its declaration and the visibility it carries there. */
+interface CangjieScopedName {
+  node: Node;
+  level: string;
+}
+
+/**
  * Files whose `package` declaration spells exactly `pkg` — the extractor
  * indexes one namespace node (named by the full dotted package) per cangjie
  * file, so the package's file set is a name lookup away.
@@ -4721,18 +4773,137 @@ function cangjiePackageFiles(pkg: string, context: ResolutionContext): Set<strin
   return files;
 }
 
+function cangjieNamespaceExists(pkg: string, context: ResolutionContext): boolean {
+  return cangjiePackageFiles(pkg, context).size > 0;
+}
+
 /**
- * Resolve a cangjie reference through its file's imports (and same-package
- * visibility). Three reachability rules, all against the file set of the
- * imported (or own) package:
- *   - `import a.b.c`      → qualified refs `c.member`
+ * The package a mapping's names live in. A glob or group names its package
+ * directly; the ambiguous no-tail form (`import a.b.c`, maybe `... as d`) is
+ * a PACKAGE when one by that path exists, and otherwise a single NAME of the
+ * PARENT package (N30: a path is a package before it is a declaration).
+ */
+function cangjieTargetPackage(m: ImportMapping, context: ResolutionContext): string | null {
+  if (cangjieNamespaceExists(m.source, context)) return m.source;
+  if (m.exportedName === '*' && m.localName !== '*') {
+    const dot = m.source.lastIndexOf('.');
+    if (dot > 0) return m.source.slice(0, dot);
+  }
+  return null;
+}
+
+/**
+ * The names a package's own declarations occupy (D44/D46): every declaration
+ * of every file, `private` ones seen from their own file alone (N1/N23), enum
+ * constructors included (they come with their enum, N44 — and a bare ctor has
+ * package scope even when the enum's name is private, N73). NOT what the
+ * package imports — the re-export layering is {@link cangjiePackageNames}.
+ */
+function cangjieOwnNames(
+  pkg: string,
+  context: ResolutionContext,
+  refFile: string
+): Map<string, CangjieScopedName[]> {
+  const names = new Map<string, CangjieScopedName[]>();
+  for (const file of cangjiePackageFiles(pkg, context)) {
+    for (const node of context.getNodesInFile(file)) {
+      if (node.language !== 'cangjie' || !CANGJIE_SCOPE_KINDS.has(node.kind)) continue;
+      if (node.kind === 'namespace') continue;
+      if (node.visibility === 'private' && file !== refFile) continue;
+      const entry = names.get(node.name) ?? [];
+      entry.push({ node, level: node.visibility ?? 'internal' });
+      names.set(node.name, entry);
+    }
+  }
+  return names;
+}
+
+/**
+ * Every name `pkg` shows (D46): its own declarations plus, transitively, what
+ * its non-private imports RE-EXPORT (N28/N29) — a glob re-export lays the
+ * whole source package's names in (N29), a name re-export binds exactly its
+ * one name under the alias it was written with, original name gone (N32), a
+ * declaration re-exported twice appears once (N34 — dedup by node id), a
+ * package itself is never re-exported (N31), a re-export narrower than the
+ * declaration leaves it out silently (N37), and a re-export cycle yields
+ * nothing (N36). Each entry keeps the level it was exported at, so a further
+ * import can be rank-checked against it.
+ */
+function cangjiePackageNames(
+  pkg: string,
+  context: ResolutionContext,
+  refFile: string,
+  visited: Set<string> = new Set()
+): Map<string, CangjieScopedName[]> {
+  const names = new Map<string, CangjieScopedName[]>();
+  if (visited.has(pkg)) return names; // N36: cyclic re-exports bring nothing
+  visited.add(pkg);
+  const add = (name: string, entry: CangjieScopedName) => {
+    const list = names.get(name) ?? [];
+    if (!list.some((e) => e.node.id === entry.node.id)) list.push(entry); // N34
+    names.set(name, list);
+  };
+  for (const [name, entries] of cangjieOwnNames(pkg, context, refFile)) {
+    for (const entry of entries) add(name, entry);
+  }
+  for (const file of cangjiePackageFiles(pkg, context)) {
+    for (const m of context.getImportMappings(file, 'cangjie')) {
+      // A plain (private) import is not exported (N11).
+      if ((m.level ?? 'private') === 'private') continue;
+      const rank = CANGJIE_VISIBILITY_RANK[m.level ?? 'private'] ?? 0;
+      if (m.localName === '*') {
+        // Glob re-export: every name the source package shows (N29), none
+        // narrower than this import's level (N37).
+        for (const [name, entries] of cangjiePackageNames(m.source, context, refFile, visited)) {
+          for (const entry of entries) {
+            if (rank <= (CANGJIE_VISIBILITY_RANK[entry.level] ?? 0)) add(name, entry);
+          }
+        }
+      } else {
+        // A name (or aliased name) re-export: only the alias is exported
+        // (N32), only as wide as the declaration (N37), and never an enum
+        // constructor — constructors are not imported by their name (N38),
+        // they come with their enum. A path that names a PACKAGE is not
+        // re-exportable at all (N31) — cangjieTargetPackage returns null for
+        // one, skipping it here.
+        const target = cangjieTargetPackage(m, context);
+        if (target) {
+          const defName = m.exportedName === '*' ? m.source.split('.').pop()! : m.exportedName;
+          for (const entry of cangjiePackageNames(target, context, refFile, visited).get(defName) ?? []) {
+            if (entry.node.kind === 'enum_member') continue;
+            if (rank <= (CANGJIE_VISIBILITY_RANK[entry.level] ?? 0)) add(m.localName, entry);
+          }
+        }
+      }
+    }
+  }
+  return names;
+}
+
+/** Entries of `names` an import of `level` may bring (N37's rank rule). */
+function cangjieAtLevel(
+  entries: CangjieScopedName[] | undefined,
+  level: string
+): CangjieScopedName[] {
+  const rank = CANGJIE_VISIBILITY_RANK[level] ?? 0;
+  return (entries ?? []).filter((e) => rank <= (CANGJIE_VISIBILITY_RANK[e.level] ?? 0));
+}
+
+/**
+ * Resolve a cangjie reference through its file's imports and package scope,
+ * with the precedence cjls pins (hir/scope.cj lookUpIn): the package's OWN
+ * declarations first — a non-function own name shadows every import; all-
+ * function own names gather the imported functions of the same name (N14);
+ * competing import routes resolve only when unique or all-function (N33's
+ * ambiguity at the use); enum constructors ride their enum (N44, N73).
+ * Three reachability rules against the imported (or own) package's names:
+ *   - `import a.b.c`      → qualified refs `c.member`; bare `c` → the package
  *   - `import a.b.c.*`    → any top-level name of a.b.c, bare
- *   - `import a.b.{x as y}` → bare `y` → the `x` of package a.b
- *   - same package        → sibling files' top-level names, bare, no import
+ *   - `import a.b.{x as y}` / `import a.b.c as d` → aliased bindings
+ *   - same package        → sibling files' top-level names, no import
  * An `imports` ref (the import statement itself) resolves to the package's
  * namespace node, giving file→package dependency edges; `std.*` and other
- * packages with no indexed files resolve to nothing — no edge rather than a
- * wrong one.
+ * unindexed packages resolve to nothing — no edge rather than a wrong one.
  */
 function resolveCangjieImportedReference(
   ref: UnresolvedRef,
@@ -4740,7 +4911,6 @@ function resolveCangjieImportedReference(
   context: ResolutionContext
 ): ResolvedRef | null {
   const refFile = ref.filePath.replace(/\\/g, '/');
-
   if (ref.referenceKind === 'imports') {
     const ns = context
       .getNodesByName(ref.referenceName)
@@ -4751,58 +4921,119 @@ function resolveCangjieImportedReference(
     return null;
   }
 
-  // Resolve a member name within a package's files. Prefer visible
-  // (non-private) declarations; fall back to any declaration in the package.
-  const findInPackage = (memberName: string, files: Set<string>): Node | undefined => {
-    if (files.size === 0) return undefined;
-    const candidates = context.getNodesByName(memberName).filter(
-      (n) => n.language === 'cangjie' && files.has(n.filePath.replace(/\\/g, '/')),
-    );
-    return candidates.find((n) => n.visibility !== 'private') ?? candidates[0];
+  const resolveUnique = (candidates: CangjieScopedName[]): ResolvedRef | null => {
+    const distinct = [...new Map(candidates.map((c) => [c.node.id, c])).values()];
+    // One target — or several same-named FUNCTIONS (overloads, N5/N14), where
+    // the call site's signature picks and a graph edge would be a guess:
+    // unique-or-drop either way.
+    if (distinct.length !== 1) return null;
+    return {
+      original: ref,
+      targetNodeId: distinct[0]!.node.id,
+      confidence: 0.9,
+      resolvedBy: 'import',
+    };
   };
 
+  const importedFunctionTargets = (candidates: CangjieScopedName[]): CangjieScopedName[] =>
+    candidates.filter((c) => c.node.kind === 'function' || c.node.kind === 'method');
+
+  // Qualified access through a package qualifier: `c.foo()` after
+  // `import a.b.c` (or `... as c`) — the member among the package's names,
+  // re-exports included.
   const dotIdx = ref.referenceName.indexOf('.');
   if (dotIdx > 0) {
-    // Qualified access through a package qualifier: `c.foo()`.
     const receiver = ref.referenceName.substring(0, dotIdx);
     const memberName = ref.referenceName.substring(dotIdx + 1).split('.')[0]!;
-    for (const imp of imports) {
-      if (imp.localName !== receiver || imp.localName === '*') continue;
-      const target = findInPackage(memberName, cangjiePackageFiles(imp.source, context));
-      if (target) {
-        return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
-      }
+    for (const m of imports) {
+      if (m.localName === '*' || m.localName !== receiver) continue;
+      if (!cangjieNamespaceExists(m.source, context)) continue;
+      const members = cangjieAtLevel(
+        cangjiePackageNames(m.source, context, refFile).get(memberName),
+        m.level ?? 'private'
+      );
+      const resolved = resolveUnique(members);
+      if (resolved) return resolved;
     }
     return null;
   }
 
-  // Bare name: a named binding, a star import, or the ref's own package.
-  for (const imp of imports) {
-    if (imp.localName === '*') {
-      // Star import — the bare name must be a top-level name of the package.
-      if (imp.exportedName !== '*') continue;
-      const target = findInPackage(ref.referenceName, cangjiePackageFiles(imp.source, context));
-      if (target) {
-        return { original: ref, targetNodeId: target.id, confidence: 0.88, resolvedBy: 'import' };
+  // The package's own names shadow imports (N13/N33): a non-function own hit
+  // wins outright; all-function own hits gather the imported ones (N14).
+  const ownNs = context
+    .getNodesInFile(refFile)
+    .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
+  const own = ownNs ? cangjieOwnNames(ownNs.name, context, refFile).get(ref.referenceName) ?? [] : [];
+  if (own.length > 0 && !own.every((e) => e.node.kind === 'function')) {
+    return resolveUnique(own);
+  }
+
+  // Bare name through the import routes: a package-qualifier binding names
+  // the PACKAGE itself (N7/N8 — a bare `c` is a PackageDef in cjls); a glob
+  // or named binding brings the member (aliased under its local name, N6).
+  const imported: CangjieScopedName[] = [];
+  let importedPackageNodeId: string | null = null;
+  for (const m of imports) {
+    if (
+      m.exportedName === '*' &&
+      m.localName === ref.referenceName &&
+      cangjieNamespaceExists(m.source, context)
+    ) {
+      // Bare use of a package qualifier → the package (PackageDef parity).
+      const ns = context
+        .getNodesByName(m.source)
+        .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
+      if (ns) importedPackageNodeId = ns.id;
+      continue;
+    }
+    if (m.localName === '*') {
+      for (const entry of cangjieAtLevel(
+        cangjiePackageNames(m.source, context, refFile).get(ref.referenceName),
+        m.level ?? 'private'
+      )) {
+        imported.push(entry);
       }
-    } else if (imp.localName === ref.referenceName) {
-      // Named binding (possibly aliased): bare local name → exported name.
-      const target = findInPackage(imp.exportedName, cangjiePackageFiles(imp.source, context));
-      if (target) {
-        return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
+    } else if (m.localName === ref.referenceName) {
+      const target = cangjieTargetPackage(m, context);
+      const defName = m.exportedName === '*' ? m.source.split('.').pop()! : m.exportedName;
+      for (const entry of cangjieAtLevel(
+        target ? cangjiePackageNames(target, context, refFile).get(defName) : undefined,
+        m.level ?? 'private'
+      )) {
+        // A constructor is not imported by its name (N38) — it rides its
+        // enum, so only a glob (or the enum's own package) brings it.
+        if (entry.node.kind === 'enum_member') continue;
+        imported.push(entry);
       }
     }
   }
 
-  // Same-package sibling: files declaring the ref's own package.
-  const ownNs = context
-    .getNodesInFile(refFile)
-    .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
-  if (ownNs && ownNs.name !== '') {
-    const target = findInPackage(ref.referenceName, cangjiePackageFiles(ownNs.name, context));
-    if (target) {
-      return { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'exact-match' };
+  if (own.length > 0) {
+    // All-function own names gather the imported functions (N14).
+    const gathered = [...own, ...importedFunctionTargets(imported)];
+    return resolveUnique(gathered);
+  }
+  if (importedPackageNodeId) {
+    return {
+      original: ref,
+      targetNodeId: importedPackageNodeId,
+      confidence: 0.85,
+      resolvedBy: 'import',
+    };
+  }
+  if (imported.length > 0) {
+    // One target of any kind resolves (cjls: size == 1 → Found); several
+    // same-named targets resolve only when they are all functions (N14's
+    // overload gather — and then unique-or-drop, since a graph edge picks
+    // one); otherwise the use is ambiguous (N33) — no edge.
+    const distinct = [...new Map(imported.map((c) => [c.node.id, c])).values()];
+    if (
+      distinct.length === 1 ||
+      imported.every((c) => c.node.kind === 'function' || c.node.kind === 'method')
+    ) {
+      return resolveUnique(distinct);
     }
+    return null;
   }
   return null;
 }
