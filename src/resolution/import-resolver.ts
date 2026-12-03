@@ -4802,16 +4802,38 @@ function cangjieTargetPackage(m: ImportMapping, context: ResolutionContext): str
 function cangjieOwnNames(
   pkg: string,
   context: ResolutionContext,
-  refFile: string
+  refFile: string,
+  viewerPkg: string | null
 ): Map<string, CangjieScopedName[]> {
   const names = new Map<string, CangjieScopedName[]>();
   for (const file of cangjiePackageFiles(pkg, context)) {
     for (const node of context.getNodesInFile(file)) {
       if (node.language !== 'cangjie' || !CANGJIE_SCOPE_KINDS.has(node.kind)) continue;
       if (node.kind === 'namespace') continue;
-      if (node.visibility === 'private' && file !== refFile) continue;
+      const level = node.visibility ?? 'internal';
+      // The relation matrix the compiler confirms (verified against cjc 1.0.5,
+      // harness rules R20*/R21*): `private` from its own file alone, `internal`
+      // from the declaring package and its DESCENDANTS only (a parent or
+      // sibling package does not see it, N2/N10), `protected` anywhere in the
+      // same module, `public` everywhere.
+      let seen = false;
+      switch (level) {
+        case 'public':
+          seen = true;
+          break;
+        case 'private':
+          seen = file === refFile;
+          break;
+        case 'internal':
+          seen = viewerPkg === pkg || (!!viewerPkg && viewerPkg.startsWith(pkg + '.'));
+          break;
+        case 'protected':
+          seen = !!viewerPkg && viewerPkg.split('.')[0] === pkg.split('.')[0];
+          break;
+      }
+      if (!seen) continue;
       const entry = names.get(node.name) ?? [];
-      entry.push({ node, level: node.visibility ?? 'internal' });
+      entry.push({ node, level });
       names.set(node.name, entry);
     }
   }
@@ -4833,6 +4855,7 @@ function cangjiePackageNames(
   pkg: string,
   context: ResolutionContext,
   refFile: string,
+  viewerPkg: string | null,
   visited: Set<string> = new Set()
 ): Map<string, CangjieScopedName[]> {
   const names = new Map<string, CangjieScopedName[]>();
@@ -4843,7 +4866,7 @@ function cangjiePackageNames(
     if (!list.some((e) => e.node.id === entry.node.id)) list.push(entry); // N34
     names.set(name, list);
   };
-  for (const [name, entries] of cangjieOwnNames(pkg, context, refFile)) {
+  for (const [name, entries] of cangjieOwnNames(pkg, context, refFile, viewerPkg)) {
     for (const entry of entries) add(name, entry);
   }
   for (const file of cangjiePackageFiles(pkg, context)) {
@@ -4854,7 +4877,7 @@ function cangjiePackageNames(
       if (m.localName === '*') {
         // Glob re-export: every name the source package shows (N29), none
         // narrower than this import's level (N37).
-        for (const [name, entries] of cangjiePackageNames(m.source, context, refFile, visited)) {
+        for (const [name, entries] of cangjiePackageNames(m.source, context, refFile, viewerPkg, visited)) {
           for (const entry of entries) {
             if (rank <= (CANGJIE_VISIBILITY_RANK[entry.level] ?? 0)) add(name, entry);
           }
@@ -4869,7 +4892,7 @@ function cangjiePackageNames(
         const target = cangjieTargetPackage(m, context);
         if (target) {
           const defName = m.exportedName === '*' ? m.source.split('.').pop()! : m.exportedName;
-          for (const entry of cangjiePackageNames(target, context, refFile, visited).get(defName) ?? []) {
+          for (const entry of cangjiePackageNames(target, context, refFile, viewerPkg, visited).get(defName) ?? []) {
             if (entry.node.kind === 'enum_member') continue;
             if (rank <= (CANGJIE_VISIBILITY_RANK[entry.level] ?? 0)) add(m.localName, entry);
           }
@@ -4938,6 +4961,13 @@ function resolveCangjieImportedReference(
   const importedFunctionTargets = (candidates: CangjieScopedName[]): CangjieScopedName[] =>
     candidates.filter((c) => c.node.kind === 'function' || c.node.kind === 'method');
 
+  // The viewing package (the ref's own), for the compiler-confirmed relation
+  // matrix on `internal`/`protected` visibility.
+  const ownNs = context
+    .getNodesInFile(refFile)
+    .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
+  const viewerPkg = ownNs?.name ?? null;
+
   // Qualified access through a package qualifier: `c.foo()` after
   // `import a.b.c` (or `... as c`) — the member among the package's names,
   // re-exports included.
@@ -4949,7 +4979,7 @@ function resolveCangjieImportedReference(
       if (m.localName === '*' || m.localName !== receiver) continue;
       if (!cangjieNamespaceExists(m.source, context)) continue;
       const members = cangjieAtLevel(
-        cangjiePackageNames(m.source, context, refFile).get(memberName),
+        cangjiePackageNames(m.source, context, refFile, viewerPkg).get(memberName),
         m.level ?? 'private'
       );
       const resolved = resolveUnique(members);
@@ -4960,10 +4990,10 @@ function resolveCangjieImportedReference(
 
   // The package's own names shadow imports (N13/N33): a non-function own hit
   // wins outright; all-function own hits gather the imported ones (N14).
-  const ownNs = context
-    .getNodesInFile(refFile)
-    .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
-  const own = ownNs ? cangjieOwnNames(ownNs.name, context, refFile).get(ref.referenceName) ?? [] : [];
+  const own =
+    ownNs
+      ? cangjieOwnNames(ownNs.name, context, refFile, viewerPkg).get(ref.referenceName) ?? []
+      : [];
   if (own.length > 0 && !own.every((e) => e.node.kind === 'function')) {
     return resolveUnique(own);
   }
@@ -4988,7 +5018,7 @@ function resolveCangjieImportedReference(
     }
     if (m.localName === '*') {
       for (const entry of cangjieAtLevel(
-        cangjiePackageNames(m.source, context, refFile).get(ref.referenceName),
+        cangjiePackageNames(m.source, context, refFile, viewerPkg).get(ref.referenceName),
         m.level ?? 'private'
       )) {
         imported.push(entry);
@@ -4997,7 +5027,7 @@ function resolveCangjieImportedReference(
       const target = cangjieTargetPackage(m, context);
       const defName = m.exportedName === '*' ? m.source.split('.').pop()! : m.exportedName;
       for (const entry of cangjieAtLevel(
-        target ? cangjiePackageNames(target, context, refFile).get(defName) : undefined,
+        target ? cangjiePackageNames(target, context, refFile, viewerPkg).get(defName) : undefined,
         m.level ?? 'private'
       )) {
         // A constructor is not imported by its name (N38) — it rides its

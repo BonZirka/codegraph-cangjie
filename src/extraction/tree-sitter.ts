@@ -3315,11 +3315,12 @@ export class TreeSitterExtractor {
     this.visitClassHeaderCode(node);
 
     const memberTypes = this.extractor.enumMemberTypes;
+    const enumVisibility = this.extractor.getVisibility?.(node);
     for (const child of body.namedChildren) {
       if (!child) continue;
 
       if (memberTypes?.includes(child.type)) {
-        const member = this.extractEnumMembers(child);
+        const member = this.extractEnumMembers(child, enumVisibility);
         // Java's `PLUS { int apply(…) { … } }`, Kotlin's `NewBuffer { override
         // fun pipe() … }`: the constant's own body declares members of its own.
         const entryBody = member ? child.namedChildren.find((c) => c.type === 'class_body') : undefined;
@@ -3341,11 +3342,16 @@ export class TreeSitterExtractor {
    * Extract enum member names from an enum member node.
    * Handles multi-case declarations (Swift: `case put, delete`) and single-case patterns.
    */
-  private extractEnumMembers(node: SyntaxNode): Node | null {
+  private extractEnumMembers(node: SyntaxNode, enumVisibility?: Node['visibility']): Node | null {
+    // An enum constructor carries its enum's visibility (cjls: "constructors
+    // retain the enum's visibility for exports" — D46/N44) — without it a
+    // language treating members as package-scoped names would read them as
+    // internal.
+    const visibility = enumVisibility ?? this.extractor?.getVisibility?.(node);
     // Try field-based name first (e.g. Rust enum_variant has a 'name' field)
     const nameNode = getChildByField(node, 'name');
     if (nameNode) {
-      return this.createNode('enum_member', getNodeText(nameNode, this.source), node);
+      return this.createNode('enum_member', getNodeText(nameNode, this.source), node, { visibility });
     }
 
     // Check for identifier-like children (Swift: simple_identifier, TS: property_identifier)
@@ -3353,7 +3359,7 @@ export class TreeSitterExtractor {
     let found = false;
     for (const child of node.namedChildren) {
       if (child && (child.type === 'simple_identifier' || child.type === 'identifier' || child.type === 'property_identifier')) {
-        const created = this.createNode('enum_member', getNodeText(child, this.source), child);
+        const created = this.createNode('enum_member', getNodeText(child, this.source), child, { visibility });
         first ??= created;
         found = true;
       }
@@ -3361,7 +3367,7 @@ export class TreeSitterExtractor {
 
     // If the node itself IS the identifier (e.g. TS property_identifier directly in enum body)
     if (!found && node.namedChildCount === 0) {
-      return this.createNode('enum_member', getNodeText(node, this.source), node);
+      return this.createNode('enum_member', getNodeText(node, this.source), node, { visibility });
     }
     return first;
   }
@@ -5160,10 +5166,11 @@ export class TreeSitterExtractor {
           ?? getChildByField(innerEnum, this.extractor.bodyField);
         if (body) {
           const memberTypes = this.extractor.enumMemberTypes;
+          const enumVisibility2 = this.extractor.getVisibility?.(node);
           for (const child of body.namedChildren) {
             if (!child) continue;
             if (memberTypes?.includes(child.type)) {
-              this.extractEnumMembers(child);
+              this.extractEnumMembers(child, enumVisibility2);
             } else {
               this.visitNode(child);
             }
