@@ -1961,12 +1961,13 @@ export class TreeSitterExtractor {
     this.nodeStack.push(enumNode.id);
 
     const memberTypes = this.extractor.enumMemberTypes;
+    const enumVisibility = this.extractor.getVisibility?.(node);
     for (let i = 0; i < body.namedChildCount; i++) {
       const child = body.namedChild(i);
       if (!child) continue;
 
       if (memberTypes?.includes(child.type)) {
-        this.extractEnumMembers(child);
+        this.extractEnumMembers(child, enumVisibility);
       } else {
         this.visitNode(child);
       }
@@ -1978,11 +1979,16 @@ export class TreeSitterExtractor {
    * Extract enum member names from an enum member node.
    * Handles multi-case declarations (Swift: `case put, delete`) and single-case patterns.
    */
-  private extractEnumMembers(node: SyntaxNode): void {
+  private extractEnumMembers(node: SyntaxNode, enumVisibility?: Node['visibility']): void {
+    // An enum constructor carries its enum's visibility (cjls: "constructors
+    // retain the enum's visibility for exports" — D46/N44) — without it a
+    // language treating members as package-scoped names would read them as
+    // internal.
+    const visibility = enumVisibility ?? this.extractor?.getVisibility?.(node);
     // Try field-based name first (e.g. Rust enum_variant has a 'name' field)
     const nameNode = getChildByField(node, 'name');
     if (nameNode) {
-      this.createNode('enum_member', getNodeText(nameNode, this.source), node);
+      this.createNode('enum_member', getNodeText(nameNode, this.source), node, { visibility });
       return;
     }
 
@@ -1991,14 +1997,14 @@ export class TreeSitterExtractor {
     for (let i = 0; i < node.namedChildCount; i++) {
       const child = node.namedChild(i);
       if (child && (child.type === 'simple_identifier' || child.type === 'identifier' || child.type === 'property_identifier')) {
-        this.createNode('enum_member', getNodeText(child, this.source), child);
+        this.createNode('enum_member', getNodeText(child, this.source), child, { visibility });
         found = true;
       }
     }
 
     // If the node itself IS the identifier (e.g. TS property_identifier directly in enum body)
     if (!found && node.namedChildCount === 0) {
-      this.createNode('enum_member', getNodeText(node, this.source), node);
+      this.createNode('enum_member', getNodeText(node, this.source), node, { visibility });
     }
   }
 
@@ -2958,11 +2964,12 @@ export class TreeSitterExtractor {
           ?? getChildByField(innerEnum, this.extractor.bodyField);
         if (body) {
           const memberTypes = this.extractor.enumMemberTypes;
+          const enumVisibility2 = this.extractor.getVisibility?.(node);
           for (let i = 0; i < body.namedChildCount; i++) {
             const child = body.namedChild(i);
             if (!child) continue;
             if (memberTypes?.includes(child.type)) {
-              this.extractEnumMembers(child);
+              this.extractEnumMembers(child, enumVisibility2);
             } else {
               this.visitNode(child);
             }

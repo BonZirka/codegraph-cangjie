@@ -400,3 +400,96 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 });
+
+/**
+ * Visibility RELATIONS, confirmed against the cjc 1.0.5 compiler (harness
+ * rules R20, R21): `internal` is seen by the declaring package and its
+ * DESCENDANTS only — a parent or sibling package does not see it (N2/N10);
+ * `protected` is seen anywhere in the same module. The compiler also rejects
+ * a public declaration exposing an internal/protected type, so fixtures keep
+ * the using declarations internal.
+ */
+describe('Cangjie visibility relations (compiler-confirmed)', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  function writeProject(files: Record<string, string>): void {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cangjie-'));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+  }
+
+  const user = (pkg: string, imp: string) =>
+    ['package ' + pkg, '', imp, '', 'func make(): Int64 { T() }', ''].join('\n');
+
+  it('N2: internal is seen by a child package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nclass T { init() {} }\n',
+      'src/a/b/y.cj': user('m.a.b', 'import m.a.*'), // m.a.b is a child of m.a
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id).map((c) => c.node.name)).toContain('make');
+    await cg.close();
+  });
+
+  it('N10: internal is not seen by a parent package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nclass T { init() {} }\n',
+      'src/u/y.cj': user('m.u', 'import m.a.*'), // m.u is a PARENT-side sibling of m.a
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('internal is not seen by a sibling package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nclass T { init() {} }\n',
+      'src/b/y.cj': user('m.b', 'import m.a.*'), // m.b is a sibling of m.a
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N10: protected is seen by a parent-side package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nprotected class T { init() {} }\n',
+      'src/u/y.cj': user('m.u', 'import m.a.*'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id).map((c) => c.node.name)).toContain('make');
+    await cg.close();
+  });
+
+  it('protected is seen by a sibling package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nprotected class T { init() {} }\n',
+      'src/b/y.cj': user('m.b', 'import m.a.*'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id).map((c) => c.node.name)).toContain('make');
+    await cg.close();
+  });
+});
