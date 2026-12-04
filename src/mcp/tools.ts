@@ -3354,28 +3354,6 @@ export class ToolHandler {
       }
     };
 
-    /**
-     * Whether the spans an agent holds for a file cover the whole file, so a
-     * footer may call that file's source complete. A file whose excerpt is a
-     * gapped cluster set or a windowed slice is NOT complete — the footer must
-     * not promise bytes it did not send (a census over the response then misses
-     * exactly the middle the gap hid).
-     */
-    const spansCoverWholeFile = (
-      spans: ReadonlyArray<ExploreLineRange>,
-      totalLines: number,
-      lastLineEmpty: boolean,
-    ): boolean => {
-      if (totalLines === 0) return true;
-      const merged = mergeRanges(spans);
-      if (merged.length !== 1) return false;
-      const only = merged[0]!;
-      if (only.start > 1) return false;
-      return only.end >= totalLines || (lastLineEmpty && only.end === totalLines - 1);
-    };
-    /** Per rendered file, whether the agent holds all of it and whether the section was clipped. */
-    const footerFacts = new Map<string, { complete: boolean; clipped: boolean }>();
-
     // Step 1: Find relevant context with generous parameters.
     // Use a large maxNodes budget — explore has its own 35k char output limit
     // that prevents context bloat, so more nodes just means better coverage
@@ -4347,8 +4325,6 @@ export class ToolHandler {
       overhead: number;
       ranges: ExploreLineRange[];
       fingerprint: string;
-      /** What the agent holds for this file — restored verbatim with the section. */
-      facts: { complete: boolean; clipped: boolean };
     };
     let suppressedFallback: SuppressedFallback | null = null;
     // Reservation carry-forward (CG-21). A reservation is a promise the render
@@ -4643,37 +4619,9 @@ export class ToolHandler {
           totalChars += body.length + lang.length + 11;
           sourceSpent += body.length;
           newSourceChars += body.length;
-          // A section that stops mid-file must say so at its end. The test is
-          // on what the agent HOLDS, not on the render paths' own shrink flags:
-          // `clipped` also fires when matched clusters were dropped while the
-          // held spans still reach the file's end, and the silent cut — a
-          // cluster whose unmatched members were dropped at build time — sets
-          // no flag at all. So: the held spans stop short of the file's last
-          // line, and no gap marker in the body explains the stop. Without the
-          // note, an agent counting on the section (a census over the response,
-          // say) misses exactly the continuation — the same failure the
-          // footer's completeness claim had, one section down.
-          const lastShown = opts.ranges.reduce((max, r) => Math.max(max, r.end), 0);
-          const heldMax = mergeRanges([...ranges, ...opts.covered]).reduce(
-            (max, r) => Math.max(max, r.end), 0);
-          const bodyMarksItsGaps = body.includes('... (gap) ...');
-          const silentlyTruncated = lastShown > 0 && heldMax < fileLines.length && !bodyMarksItsGaps;
-          if (silentlyTruncated) {
-            const clipNote = `> (clipped: this excerpt ends at line ${lastShown} of ${fileLines.length} — the file continues; another codegraph_explore naming this file returns the rest.)`;
-            lines.push(clipNote, '');
-            totalChars += clipNote.length + 2;
-          }
           diag?.recordRender(filePath, opts.mode, body.length, opts.clipped || opts.covered.length > 0);
           if (opts.covered.length > 0) diag?.recordDedup(filePath, coveredChars(opts.covered), opts.covered);
           noteEmitted(filePath, [...ranges, ...opts.covered], body.length, fingerprint);
-          footerFacts.set(filePath, {
-            complete: spansCoverWholeFile(
-              [...ranges, ...opts.covered],
-              fileLines.length,
-              fileLines[fileLines.length - 1] === '',
-            ),
-            clipped: opts.clipped || silentlyTruncated,
-          });
           renderedFilePaths.push(filePath);
           filesIncluded++;
           return;
@@ -4688,14 +4636,6 @@ export class ToolHandler {
         diag?.recordRender(filePath, 'backref', 0, false);
         diag?.recordDedup(filePath, coveredChars(opts.covered), opts.covered);
         noteEmitted(filePath, opts.covered, 0, fingerprint);
-        const lastLineEmpty = fileLines[fileLines.length - 1] === '';
-        const heldFacts = {
-          // `served`, not `covered`: the agent holds everything prior calls
-          // sent, which can exceed what this call wanted to re-serve.
-          complete: spansCoverWholeFile([...served, ...opts.covered], fileLines.length, lastLineEmpty),
-          clipped: opts.clipped,
-        };
-        footerFacts.set(filePath, heldFacts);
         renderedFilePaths.push(filePath);
         if (!suppressedFallback && opts.fullBody.length > 0) {
           suppressedFallback = {
@@ -4707,7 +4647,6 @@ export class ToolHandler {
             overhead: opts.overhead,
             ranges: opts.fullRanges,
             fingerprint,
-            facts: heldFacts,
           };
         }
       };
@@ -5781,7 +5720,6 @@ export class ToolHandler {
           bytes: restore.sourceChars,
           fingerprint: restore.fingerprint,
         });
-        footerFacts.set(restore.filePath, restore.facts);
         diag?.recordRender(restore.filePath, 'clusters', restore.sourceChars, false);
         diag?.recordDedup(restore.filePath, 0, []);
       }
@@ -5869,36 +5807,8 @@ export class ToolHandler {
     // On small projects the budget gates this off — but if we actually had to
     // trim or drop clusters, surface a brief note so the agent knows it can
     // still Read for more detail.
-    //
-    // The claim is made PER FILE, from what was actually sent: a section whose
-    // spans cover the whole file is complete; a gapped cluster set or a windowed
-    // slice is not. Claiming completeness for those sends the agent away
-    // trusting an excerpt that silently skips its middle.
-    const facts = [...footerFacts.values()];
-    const completeFiles = facts.filter((f) => f.complete).length;
-    const excerptedFiles = facts.length - completeFiles;
-    const clippedCount = facts.filter((f) => f.clipped).length;
-    const doNotReread =
-      'If your question also needs files/symbols listed under "Not shown above" (or any area this call didn\'t cover), make ANOTHER codegraph_explore targeting those names — it returns the same source with line numbers and is cheaper and more complete than reading. Reserve Read for a single specific line range explore can\'t surface.';
-    /**
-     * The honest claim, in full and in short. The short form exists for the
-     * saturated response: the fitter drops epilogue blocks that do not fit, and
-     * the densest responses — many gapped sections — are exactly where the
-     * agent most needs to know the source is excerpted. Better a one-line
-     * pointer at the markers than silence that reads as completeness.
-     */
-    const completenessShort =
-      excerptedFiles > 0
-        ? `> Source above is excerpted — ${completeFiles} of ${filesIncluded} files complete; the others carry gaps or clipped tails (see the "… (gap) …" and "(clipped: …)" markers).`
-        : '';
     const completenessBlock: string[] = budget.includeCompletenessSignal
-      ? [
-          '',
-          '---',
-          excerptedFiles === 0
-            ? `> **Complete source for ${filesIncluded} files is included above — do NOT re-read them.** ${doNotReread}`
-            : `> **Excerpted source for ${filesIncluded} files above — complete for ${completeFiles}, and carrying gaps ("… (gap) …")${clippedCount > 0 ? ' or clipped tails ("(clipped: …)" notes)' : ''} for the other ${excerptedFiles}. Do NOT re-read the complete ones.** ${doNotReread}`,
-        ]
+      ? ['', '---', `> **Complete source for ${filesIncluded} files is included above — do NOT re-read them.** If your question also needs files/symbols listed under "Not shown above" (or any area this call didn't cover), make ANOTHER codegraph_explore targeting those names — it returns the same source with line numbers and is cheaper and more complete than reading. Reserve Read for a single specific line range explore can't surface.`]
       : anyFileTrimmed
         ? ['', `> Some file sections were trimmed for size. For a specific symbol you still need, run another \`codegraph_explore\` (or \`codegraph_node\`) with its exact name — line-numbered source, cheaper and more complete than Read.`]
         : [];
@@ -5930,11 +5840,9 @@ export class ToolHandler {
       block.reduce((n, s) => n + s.length + 1, 0);
     let room = hardCeiling - (flow.text.length + lines.join('\n').length);
 
-    const keepCompleteness = completenessBlock.length > 0 && roomFor(completenessBlock) <= room;
+    const keepCompleteness = completenessBlock.length > 0
+      && roomFor(completenessBlock) <= room;
     if (keepCompleteness) room -= roomFor(completenessBlock);
-    const keepCompletenessShort =
-      !keepCompleteness && completenessShort.length > 0 && roomFor([completenessShort]) <= room;
-    if (keepCompletenessShort) room -= roomFor([completenessShort]);
 
     const pointerBlock: string[] = [];
     if (pointerEntries.length > 0) {
@@ -5968,7 +5876,6 @@ export class ToolHandler {
 
     lines.push(...pointerBlock);
     if (keepCompleteness) lines.push(...completenessBlock);
-    if (keepCompletenessShort) lines.push('', completenessShort);
     if (keepBudgetNote) lines.push(...budgetBlock);
     if (pointersLost && roomFor([EPILOGUE_LOST_NOTE, '']) <= room) {
       lines.push('', EPILOGUE_LOST_NOTE);
