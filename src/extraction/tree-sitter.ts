@@ -6676,6 +6676,26 @@ export class TreeSitterExtractor {
         }
       }
     } else {
+      // A language that names its own callee owns the rest of this path: the
+      // hook decides, per `callTypes` node, whether it is a call (the name) or
+      // not (undefined — cangjie's `postfix_expression` is also a member
+      // read), and extractCall owns the emission, here and in the body
+      // walker's fallback below. No generic fall-through: the language's
+      // shapes are not the ones the branches under `func` read, so a node the
+      // hook declines must not be re-read as a TS-style callee.
+      if (this.extractor!.extractBareCall) {
+        const named = this.extractor!.extractBareCall(node, this.source);
+        if (named && callerId) {
+          this.unresolvedReferences.push({
+            fromNodeId: callerId,
+            referenceName: named,
+            referenceKind: 'calls',
+            line: node.startPosition.row + 1,
+            column: node.startPosition.column,
+          });
+        }
+        return;
+      }
       let func = getChildByField(node, 'function') || node.namedChild(0);
       if (func && (this.language === 'typescript' || this.language === 'tsx' || this.language === 'arkts')) {
         const peeled = peelTsPrefixedCallee(func);

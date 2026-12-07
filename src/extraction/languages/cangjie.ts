@@ -14,9 +14,10 @@ import type { LanguageExtractor } from '../tree-sitter-types';
  *     `suffix` field is a `call_suffix` (`f(1)`, `obj.m(1)`, `Pkg.T.m(1)`).
  *     The trailing-lambda form `f() { x => … }` puts the lambda INSIDE the
  *     call_suffix, so nested calls attribute to the right caller. The
- *     callee-name logic lives HERE (cangjieCalleeName), reached through the
- *     extractBareCall hook (bodies) and the visitNode hook (declaration
- *     level) — the shared extractCall needs no cangjie branch.
+ *     callee-name logic lives HERE (cangjieCalleeName): `callTypes` routes
+ *     the node to the shared extractCall, which delegates to the
+ *     extractBareCall hook for the name and owns the emission — bodies and
+ *     declaration level alike, one call path.
  *   - `class C <: Base & Iface` — each supertype is a `superclass` child of
  *     the type header (renamed from `super_or_interface` so the shared
  *     extractInheritance list handles it), read by its first named child.
@@ -214,13 +215,12 @@ export const cangjieExtractor: LanguageExtractor = {
   enumMemberTypes: [],
   typeAliasTypes: ['type_alias'],
   importTypes: ['import_list'],
-  // Calls route through this file's own hooks, not the shared extractCall:
-  // `extractBareCall` covers the body walker (calls inside function bodies —
-  // the walker emits the ref itself, same shape the branch pushed), and the
-  // visitNode hook below covers the declaration-level walk, which has no
-  // bare-call dispatch. callTypes stays empty so the shared path, which has
-  // no cangjie shape knowledge, is never invoked.
-  callTypes: [],
+  // Calls route through the standard dispatch: `callTypes` names the node,
+  // `extractCall` delegates to `extractBareCall` for the name (the language's
+  // own callee logic — the shared call path needs no cangjie branch), and a
+  // declined node (`obj.m` member read) emits nothing. The hook serves both
+  // walkers — the body walker's fallback and extractCall's delegation.
+  callTypes: ['postfix_expression'],
   extractBareCall: (node, source) =>
     node.type === 'postfix_expression' ? cangjieCalleeName(node, source) : undefined,
   variableTypes: ['variable_declaration'],
@@ -363,29 +363,6 @@ export const cangjieExtractor: LanguageExtractor = {
       ctx.createNode('enum_member', getNodeText(node, ctx.source), node, {
         visibility: enumNode?.visibility,
       });
-      return true;
-    }
-    // A call at declaration level (`let x = f()`, a top-level `foo()`): the
-    // body walker covers calls inside function bodies via extractBareCall,
-    // but this level has no bare-call dispatch, so the hook emits the ref
-    // itself and walks the children — nested calls attribute to their own
-    // callers. A non-call postfix (`obj.m` member read) emits nothing.
-    if (node.type === 'postfix_expression') {
-      const name = cangjieCalleeName(node, ctx.source);
-      const caller = ctx.nodeStack[ctx.nodeStack.length - 1];
-      if (name && caller) {
-        ctx.addUnresolvedReference({
-          fromNodeId: caller,
-          referenceName: name,
-          referenceKind: 'calls',
-          line: node.startPosition.row + 1,
-          column: node.startPosition.column,
-        });
-      }
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
-        if (child) ctx.visitNode(child);
-      }
       return true;
     }
     if (node.type === 'enum_constructor' || node.type === 'case_pattern') {

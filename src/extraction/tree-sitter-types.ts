@@ -399,6 +399,15 @@ export interface LanguageExtractor {
    * Used by Ruby where `reset` (no parens, no receiver) is a method call but
    * tree-sitter parses it as a plain `identifier` node instead of `call`/`method_call`.
    * Returns the callee name if this node is a bare call, or undefined if not.
+   *
+   * For a language whose call shape the generic tail cannot read at all, the
+   * hook instead OWNS the language's whole call path: list the node type in
+   * `callTypes`, and `extractCall` consults this hook in place of the generic
+   * branches — a returned name is the call's ref, undefined means the node is
+   * not a call (no generic fall-through, so a member read is never re-read as
+   * a callee). The body walker's fallback consults it for the same nodes
+   * outside `callTypes`. Cangjie rides this: every call is a
+   * `postfix_expression` whose callee is a suffix chain (`cangjieCalleeName`).
    */
   extractBareCall?: (node: SyntaxNode, source: string) => string | undefined;
 
