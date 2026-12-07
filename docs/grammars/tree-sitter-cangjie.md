@@ -2,12 +2,18 @@
 
 `src/extraction/wasm/tree-sitter-cangjie.wasm` is built from
 [ide4cj/tree-sitter-cangjie](https://github.com/ide4cj/tree-sitter-cangjie)
-(MIT) at commit `60e23b83a` — **as-is, with no patch**. Unlike the COBOL and
-VB.NET grammars (which carry vendored patches), upstream is used directly: it
-is the grammar Zed and `cangjie.nvim` already ship, and the AST it produces is
+(MIT) at commit `60e23b83a` **plus one local commit** on the vendoring clone's
+`codegraph-absorbed` branch (`0bb15401b`): the `super_or_interface` node is
+renamed **`superclass`**, the Swift spelling the shared extractInheritance
+list already handles, so `class C <: Base & Iface` extraction needs no
+cangjie entry in codegraph. The rename is shape-neutral (same single
+aliased-name child, optional type arguments); the only downstream consumer of
+the old name is a highlight query. Unlike the COBOL and VB.NET grammars
+(which carry vendored patches), this is the only divergence from upstream: it
+is still the grammar Zed and `cangjie.nvim` ship, and the AST it produces is
 extraction-grade — every declaration the extractor maps carries `field()`
 names (`name`, `parameters`, `body`, `return_type`), which is not the norm for
-community grammars. A patched fork would drift from what the editors see.
+community grammars.
 
 ## The grammar's shape (what the extractor depends on)
 
@@ -52,6 +58,7 @@ belong upstream, and a vendored patch would fork the grammar):
 git clone https://github.com/ide4cj/tree-sitter-cangjie
 cd tree-sitter-cangjie
 git checkout 60e23b83a
+# apply the vendoring clone's codegraph-absorbed branch on top (the superclass rename)
 npm install                       # tree-sitter-cli ^0.25.10
 npx tree-sitter test              # the regression baseline
 npx tree-sitter build --wasm --docker -o tree-sitter-cangjie.wasm

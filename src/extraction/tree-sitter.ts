@@ -3315,12 +3315,11 @@ export class TreeSitterExtractor {
     this.visitClassHeaderCode(node);
 
     const memberTypes = this.extractor.enumMemberTypes;
-    const enumVisibility = this.extractor.getVisibility?.(node);
     for (const child of body.namedChildren) {
       if (!child) continue;
 
       if (memberTypes?.includes(child.type)) {
-        const member = this.extractEnumMembers(child, enumVisibility);
+        const member = this.extractEnumMembers(child);
         // Java's `PLUS { int apply(…) { … } }`, Kotlin's `NewBuffer { override
         // fun pipe() … }`: the constant's own body declares members of its own.
         const entryBody = member ? child.namedChildren.find((c) => c.type === 'class_body') : undefined;
@@ -3342,16 +3341,11 @@ export class TreeSitterExtractor {
    * Extract enum member names from an enum member node.
    * Handles multi-case declarations (Swift: `case put, delete`) and single-case patterns.
    */
-  private extractEnumMembers(node: SyntaxNode, enumVisibility?: Node['visibility']): Node | null {
-    // An enum constructor carries its enum's visibility (cjls: "constructors
-    // retain the enum's visibility for exports" — D46/N44) — without it a
-    // language treating members as package-scoped names would read them as
-    // internal.
-    const visibility = enumVisibility ?? this.extractor?.getVisibility?.(node);
+  private extractEnumMembers(node: SyntaxNode): Node | null {
     // Try field-based name first (e.g. Rust enum_variant has a 'name' field)
     const nameNode = getChildByField(node, 'name');
     if (nameNode) {
-      return this.createNode('enum_member', getNodeText(nameNode, this.source), node, { visibility });
+      return this.createNode('enum_member', getNodeText(nameNode, this.source), node);
     }
 
     // Check for identifier-like children (Swift: simple_identifier, TS: property_identifier)
@@ -3359,7 +3353,7 @@ export class TreeSitterExtractor {
     let found = false;
     for (const child of node.namedChildren) {
       if (child && (child.type === 'simple_identifier' || child.type === 'identifier' || child.type === 'property_identifier')) {
-        const created = this.createNode('enum_member', getNodeText(child, this.source), child, { visibility });
+        const created = this.createNode('enum_member', getNodeText(child, this.source), child);
         first ??= created;
         found = true;
       }
@@ -3367,7 +3361,7 @@ export class TreeSitterExtractor {
 
     // If the node itself IS the identifier (e.g. TS property_identifier directly in enum body)
     if (!found && node.namedChildCount === 0) {
-      return this.createNode('enum_member', getNodeText(node, this.source), node, { visibility });
+      return this.createNode('enum_member', getNodeText(node, this.source), node);
     }
     return first;
   }
@@ -5166,11 +5160,10 @@ export class TreeSitterExtractor {
           ?? getChildByField(innerEnum, this.extractor.bodyField);
         if (body) {
           const memberTypes = this.extractor.enumMemberTypes;
-          const enumVisibility2 = this.extractor.getVisibility?.(node);
           for (const child of body.namedChildren) {
             if (!child) continue;
             if (memberTypes?.includes(child.type)) {
-              this.extractEnumMembers(child, enumVisibility2);
+              this.extractEnumMembers(child);
             } else {
               this.visitNode(child);
             }
@@ -6263,112 +6256,6 @@ export class TreeSitterExtractor {
     // wrapped in a FIELDLESS postfix_expression (the plain-_primary_expression
     // production has no base/suffix fields), and `obj?.m(1)` puts BOTH the
     // member and the call inside one quest_access suffix.
-    if (this.language === 'cangjie' && node.type === 'postfix_expression') {
-      const suffix = getChildByField(node, 'suffix');
-      if (!suffix) return;
-      // `obj?.m(1)` → quest_access(field_access, call_suffix)
-      const isQuestCall =
-        suffix.type === 'quest_access' &&
-        suffix.namedChildren.some((c: SyntaxNode) => c.type === 'call_suffix');
-      if (suffix.type !== 'call_suffix' && !isQuestCall) return;
-      // Unwrap the fieldless postfix wrapper around a bare identifier.
-      const unwrap = (n: SyntaxNode | null): SyntaxNode | null =>
-        n && n.type === 'postfix_expression' && n.namedChildCount === 1
-          ? (n.namedChild(0) ?? n)
-          : n;
-      const base = unwrap(getChildByField(node, 'base'));
-      if (!base) return;
-
-      let calleeName = '';
-      if (base.type === 'identifier' || base.type === 'package_identifier') {
-        // Bare call: `f(…)` — or a constructor call `Foo(…)`, which resolution
-        // treats Python-style (a bare name may target the class node).
-        calleeName = getNodeText(base, this.source);
-      } else if (base.type === 'postfix_expression') {
-        // `obj.m(…)`: the receiver's suffix holds the member (`field_access`
-        // for `.` — its identifier child; `scope_resolution` for `::`).
-        const member = getChildByField(base, 'suffix');
-        const receiver = unwrap(getChildByField(base, 'base'));
-        const memberNameNode =
-          member && (member.type === 'field_access' || member.type === 'scope_resolution')
-            ? member
-            : isQuestCall
-              ? suffix.namedChildren.find((c: SyntaxNode) => c.type === 'field_access')
-              : null;
-        const memberName = memberNameNode
-          ? memberNameNode.namedChildren.find((c: SyntaxNode) => c.type === 'identifier')
-          : null;
-        const name = memberName ? getNodeText(memberName, this.source) : '';
-          if (name) {
-            if (receiver?.type === 'this_super_expression') {
-              // `this.m()` / `super.m()` — implicit self; the bare name resolves
-              // in the enclosing class's scope.
-              calleeName = name;
-            } else if (receiver?.type === 'identifier') {
-              calleeName = `${getNodeText(receiver, this.source)}.${name}`;
-            } else if (
-              receiver?.type === 'postfix_expression' &&
-              getChildByField(receiver, 'suffix')?.type === 'call_suffix'
-            ) {
-              // A CONSTRUCTED or fluent receiver: `Widget().tuned()` /
-              // `Widget.make().tuned()`. When the inner call resolves to a
-              // capitalized bare name (the constructor form) or a capitalized
-              // class + one member (the static-factory form), encode
-              // `Widget().tuned` / `Widget.make().tuned` — the
-              // matchDottedCallChain forms (CONSTRUCTS_VIA_BARE_CALL family:
-              // Kotlin/Swift/Scala/Dart) that infer the receiver as the
-              // constructed class (or what the factory returns) and validate
-              // the method on it. Instance chains (`obj.m().n()`) keep the
-              // bare member name, exactly as the lowercase-receiver
-              // Java/Kotlin chains do.
-              const innerBase = unwrap(getChildByField(receiver, 'base'));
-              let innerText: string | null = null;
-              if (
-                innerBase?.type === 'identifier' &&
-                /^[A-Z]/.test(getNodeText(innerBase, this.source))
-              ) {
-                innerText = getNodeText(innerBase, this.source);
-              } else if (innerBase?.type === 'postfix_expression') {
-                const factoryReceiver = unwrap(getChildByField(innerBase, 'base'));
-                const factoryMember = getChildByField(innerBase, 'suffix');
-                if (
-                  factoryReceiver?.type === 'identifier' &&
-                  /^[A-Z]/.test(getNodeText(factoryReceiver, this.source)) &&
-                  factoryMember?.type === 'field_access'
-                ) {
-                  const memberName2 = factoryMember.namedChildren.find(
-                    (c: SyntaxNode) => c.type === 'identifier',
-                  );
-                  if (memberName2) {
-                    innerText = `${getNodeText(factoryReceiver, this.source)}.${getNodeText(memberName2, this.source)}`;
-                  }
-                }
-              }
-              calleeName = innerText ? `${innerText}().${name}` : name;
-            } else {
-              // A longer chain (`a.b.m()`, `obj.m().n()`) or a package-qualified
-              // path — drop the receiver and keep the member name, which
-              // resolves when unambiguous (same policy as the one-dot
-              // receiver regex: multi-dot receivers are not matched).
-              calleeName = name;
-            }
-          }
-        // A non-member receiver (call result, index, parenthesized) has no
-        // static name to link — the walker still descends into its children.
-      }
-
-      if (calleeName) {
-        this.unresolvedReferences.push({
-          fromNodeId: callerId,
-          referenceName: calleeName,
-          referenceKind: 'calls',
-          line: node.startPosition.row + 1,
-          column: node.startPosition.column,
-        });
-      }
-      return;
-    }
-
     // Ruby `call` nodes use `receiver` + `method` fields (tree-sitter-ruby), not
     // the `object`/`name`/`function` fields the branches below expect — so
     // without this they fell through to the generic path, which took the
@@ -8805,11 +8692,7 @@ export class TreeSitterExtractor {
         child.type === 'extends_clause' ||
         child.type === 'superclass' ||
         child.type === 'base_clause' || // PHP class extends
-        child.type === 'extends_interfaces' || // Java interface extends
-        // Cangjie `class C <: Base & Iface` — each supertype is its own
-        // super_or_interface child of the type header; the generic path below
-        // reads its first named child (the type node) as the target.
-        child.type === 'super_or_interface'
+        child.type === 'extends_interfaces' // Java interface extends
       ) {
         // Scala: `extends A[X] with B with C` packs EVERY supertype into the
         // one extends_clause (separated by `with`), each a `generic_type` /

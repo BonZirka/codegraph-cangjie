@@ -14,10 +14,12 @@ import type { LanguageExtractor } from '../tree-sitter-types';
  *     `suffix` field is a `call_suffix` (`f(1)`, `obj.m(1)`, `Pkg.T.m(1)`).
  *     The trailing-lambda form `f() { x => … }` puts the lambda INSIDE the
  *     call_suffix, so nested calls attribute to the right caller. The
- *     cangjie branch in extractCall (tree-sitter.ts) reads base+suffix and
- *     emits `receiver.member` / bare names.
- *   - `class C <: Base & Iface` — supertypes are `super_or_interface` children
- *     of the type header (handled in extractInheritance).
+ *     callee-name logic lives HERE (cangjieCalleeName), reached through the
+ *     extractBareCall hook (bodies) and the visitNode hook (declaration
+ *     level) — the shared extractCall needs no cangjie branch.
+ *   - `class C <: Base & Iface` — each supertype is a `superclass` child of
+ *     the type header (renamed from `super_or_interface` so the shared
+ *     extractInheritance list handles it), read by its first named child.
  *   - `extend C { func m() {} }` — the Rust `impl` model: the extend emits no
  *     node; its members are functions whose getReceiverType walks up to the
  *     extend_definition, so `obj.m()` resolves against the extended type.
@@ -91,6 +93,111 @@ function isLocalDeclaration(node: SyntaxNode): boolean {
   return false;
 }
 
+/**
+ * The callee name a cangjie call resolves as, or undefined when the
+ * `postfix_expression` is not a call (its suffix is a member/index read or it
+ * is a bare value). The ported body of the shared extractCall branch this
+ * file replaces: a call is `postfix_expression` whose `suffix` is a
+ * `call_suffix` (or a `quest_access` packing one), a bare callee sits in a
+ * FIELDLESS postfix wrapper, and `obj?.m(1)` nests the member under the
+ * quest.
+ */
+function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined {
+  const suffix = getChildByField(node, 'suffix');
+  if (!suffix) return undefined;
+  // `obj?.m(1)` → quest_access(field_access, call_suffix)
+  const isQuestCall =
+    suffix.type === 'quest_access' &&
+    suffix.namedChildren.some((c: SyntaxNode) => c.type === 'call_suffix');
+  if (suffix.type !== 'call_suffix' && !isQuestCall) return undefined;
+  // Unwrap the fieldless postfix wrapper around a bare identifier.
+  const unwrap = (n: SyntaxNode | null): SyntaxNode | null =>
+    n && n.type === 'postfix_expression' && n.namedChildCount === 1
+      ? (n.namedChild(0) ?? n)
+      : n;
+  const base = unwrap(getChildByField(node, 'base'));
+  if (!base) return undefined;
+
+  let calleeName = '';
+  if (base.type === 'identifier' || base.type === 'package_identifier') {
+    // Bare call: `f(…)` — or a constructor call `Foo(…)`, which resolution
+    // treats Python-style (a bare name may target the class node).
+    calleeName = getNodeText(base, source);
+  } else if (base.type === 'postfix_expression') {
+    // `obj.m(…)`: the receiver's suffix holds the member (`field_access`
+    // for `.` — its identifier child; `scope_resolution` for `::`).
+    const member = getChildByField(base, 'suffix');
+    const receiver = unwrap(getChildByField(base, 'base'));
+    const memberNameNode =
+      member && (member.type === 'field_access' || member.type === 'scope_resolution')
+        ? member
+        : isQuestCall
+          ? suffix.namedChildren.find((c: SyntaxNode) => c.type === 'field_access')
+          : null;
+    const memberName = memberNameNode
+      ? memberNameNode.namedChildren.find((c: SyntaxNode) => c.type === 'identifier')
+      : null;
+    const name = memberName ? getNodeText(memberName, source) : '';
+    if (name) {
+      if (receiver?.type === 'this_super_expression') {
+        // `this.m()` / `super.m()` — implicit self; the bare name resolves
+        // in the enclosing class's scope.
+        calleeName = name;
+      } else if (receiver?.type === 'identifier') {
+        calleeName = `${getNodeText(receiver, source)}.${name}`;
+      } else if (
+        receiver?.type === 'postfix_expression' &&
+        getChildByField(receiver, 'suffix')?.type === 'call_suffix'
+      ) {
+        // A CONSTRUCTED or fluent receiver: `Widget().tuned()` /
+        // `Widget.make().tuned()`. When the inner call resolves to a
+        // capitalized bare name (the constructor form) or a capitalized
+        // class + one member (the static-factory form), encode
+        // `Widget().tuned` / `Widget.make().tuned` — the
+        // matchDottedCallChain forms (CONSTRUCTS_VIA_BARE_CALL family:
+        // Kotlin/Swift/Scala/Dart) that infer the receiver as the
+        // constructed class (or what the factory returns) and validate
+        // the method on it. Instance chains (`obj.m().n()`) keep the
+        // bare member name, exactly as the lowercase-receiver
+        // Java/Kotlin chains do.
+        const innerBase = unwrap(getChildByField(receiver, 'base'));
+        let innerText: string | null = null;
+        if (
+          innerBase?.type === 'identifier' &&
+          /^[A-Z]/.test(getNodeText(innerBase, source))
+        ) {
+          innerText = getNodeText(innerBase, source);
+        } else if (innerBase?.type === 'postfix_expression') {
+          const factoryReceiver = unwrap(getChildByField(innerBase, 'base'));
+          const factoryMember = getChildByField(innerBase, 'suffix');
+          if (
+            factoryReceiver?.type === 'identifier' &&
+            /^[A-Z]/.test(getNodeText(factoryReceiver, source)) &&
+            factoryMember?.type === 'field_access'
+          ) {
+            const memberName2 = factoryMember.namedChildren.find(
+              (c: SyntaxNode) => c.type === 'identifier',
+            );
+            if (memberName2) {
+              innerText = `${getNodeText(factoryReceiver, source)}.${getNodeText(memberName2, source)}`;
+            }
+          }
+        }
+        calleeName = innerText ? `${innerText}().${name}` : name;
+      } else {
+        // A longer chain (`a.b.m()`, `obj.m().n()`) or a package-qualified
+        // path — drop the receiver and keep the member name, which
+        // resolves when unambiguous (same policy as the one-dot
+        // receiver regex: multi-dot receivers are not matched).
+        calleeName = name;
+      }
+    }
+    // A non-member receiver (call result, index, parenthesized) has no
+    // static name to link — the walker still descends into its children.
+  }
+  return calleeName || undefined;
+}
+
 export const cangjieExtractor: LanguageExtractor = {
   // `main_definition` is `func main` with the keyword as its name — resolveName
   // supplies "main". `operator_function_definition` names `operator +`.
@@ -101,15 +208,21 @@ export const cangjieExtractor: LanguageExtractor = {
   structTypes: ['struct_definition'],
   enumTypes: ['enum_definition'],
   // enum_body's constants ARE bare identifiers (the `enum_constant` field
-  // labels them without a wrapper node), so the member check matches the
-  // identifier children directly; payload types parse as non-identifier nodes
-  // and are ignored.
-  enumMemberTypes: ['identifier'],
+  // labels them without a wrapper node); they are extracted by the visitNode
+  // hook below, which also gives each constructor its enum's visibility —
+  // so enumMemberTypes stays empty and the shared member path is never used.
+  enumMemberTypes: [],
   typeAliasTypes: ['type_alias'],
   importTypes: ['import_list'],
-  // Every postfix chain reaches extractCall; the cangjie branch there filters
-  // to the ones whose suffix is a call_suffix (member/index reads fall back).
-  callTypes: ['postfix_expression'],
+  // Calls route through this file's own hooks, not the shared extractCall:
+  // `extractBareCall` covers the body walker (calls inside function bodies —
+  // the walker emits the ref itself, same shape the branch pushed), and the
+  // visitNode hook below covers the declaration-level walk, which has no
+  // bare-call dispatch. callTypes stays empty so the shared path, which has
+  // no cangjie shape knowledge, is never invoked.
+  callTypes: [],
+  extractBareCall: (node, source) =>
+    node.type === 'postfix_expression' ? cangjieCalleeName(node, source) : undefined,
   variableTypes: ['variable_declaration'],
   fieldTypes: ['variable_declaration'],
   propertyTypes: ['property_definition'],
@@ -238,6 +351,43 @@ export const cangjieExtractor: LanguageExtractor = {
   // lookUp does: a visible constructor makes it a ctor use; a name nothing
   // declares (a real fresh binding) leaves a dead ref, which costs nothing.
   visitNode: (node, ctx) => {
+    // An enum constructor (`| A`, `| B(Int64)` — a bare identifier child of
+    // the enum body) carries its enum's visibility (cjls: "constructors
+    // retain the enum's visibility for exports" — D46/N44): the enum is on
+    // the scope stack while its body visits, and its already-computed
+    // visibility is what the member inherits. Without it a member of a
+    // `private enum` would read as project-visible.
+    if (node.type === 'identifier' && node.parent?.type === 'enum_body') {
+      const enumId = ctx.nodeStack[ctx.nodeStack.length - 1];
+      const enumNode = enumId ? ctx.nodes.find((n) => n.id === enumId) : undefined;
+      ctx.createNode('enum_member', getNodeText(node, ctx.source), node, {
+        visibility: enumNode?.visibility,
+      });
+      return true;
+    }
+    // A call at declaration level (`let x = f()`, a top-level `foo()`): the
+    // body walker covers calls inside function bodies via extractBareCall,
+    // but this level has no bare-call dispatch, so the hook emits the ref
+    // itself and walks the children — nested calls attribute to their own
+    // callers. A non-call postfix (`obj.m` member read) emits nothing.
+    if (node.type === 'postfix_expression') {
+      const name = cangjieCalleeName(node, ctx.source);
+      const caller = ctx.nodeStack[ctx.nodeStack.length - 1];
+      if (name && caller) {
+        ctx.addUnresolvedReference({
+          fromNodeId: caller,
+          referenceName: name,
+          referenceKind: 'calls',
+          line: node.startPosition.row + 1,
+          column: node.startPosition.column,
+        });
+      }
+      for (let i = 0; i < node.namedChildCount; i++) {
+        const child = node.namedChild(i);
+        if (child) ctx.visitNode(child);
+      }
+      return true;
+    }
     if (node.type === 'enum_constructor' || node.type === 'case_pattern') {
       const caller = ctx.nodeStack[ctx.nodeStack.length - 1];
       if (caller) {
