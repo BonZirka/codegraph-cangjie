@@ -14616,6 +14616,22 @@ describe('Cangjie Extraction', () => {
     expect(getSupportedLanguages()).toContain('cangjie');
   });
 
+  it('extracts a finalizer as a method named ~init, body walked', () => {
+    const code = [
+      'package a.b',
+      '',
+      'class WithFinalizer {',
+      '    ~init() { cleanup() }',
+      '    func cleanup(): Unit { () }',
+      '}',
+    ].join('\n');
+    const result = extractFromSource('fin.cj', code, 'cangjie');
+    expect(result.errors).toEqual([]);
+    expect(result.nodes.some((n) => n.kind === 'method' && n.name === '~init')).toBe(true);
+    // the finalizer's body walked: the cleanup() call inside it is a ref
+    expect(result.unresolvedReferences.some((r) => r.referenceName === 'cleanup')).toBe(true);
+  });
+
   it('extracts declarations, members and visibility', () => {
     const code = [
       'package a.b',

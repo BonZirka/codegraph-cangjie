@@ -232,7 +232,7 @@ export const cangjieExtractor: LanguageExtractor = {
   // supplies "main". `operator_function_definition` names `operator +`.
   functionTypes: ['function_definition', 'operator_function_definition', 'main_definition'],
   classTypes: ['class_definition'],
-  methodTypes: ['function_definition', 'operator_function_definition', 'init', 'primary_init'],
+  methodTypes: ['function_definition', 'operator_function_definition', 'init', 'primary_init', 'finalizer'],
   interfaceTypes: ['interface_definition'],
   structTypes: ['struct_definition'],
   enumTypes: ['enum_definition'],
@@ -265,6 +265,9 @@ export const cangjieExtractor: LanguageExtractor = {
         return 'main';
       case 'init':
         return 'init';
+      case 'finalizer':
+        // `~init()` — the source spelling, the way `init` keeps its keyword.
+        return '~init';
       case 'primary_init': {
         // The primary constructor's name is the class name — the `class_name`
         // child carries no field label here (the `name` field exists only on
@@ -291,7 +294,8 @@ export const cangjieExtractor: LanguageExtractor = {
   // type. Everything else uses the `body` field.
   resolveBody: (node) => {
     if (node.type === 'primary_init') return node;
-    if (node.type === 'main_definition') {
+    // The finalizer's block is unlabeled too (`finalizer: seq('~', INIT, '(', ')', block)`).
+    if (node.type === 'main_definition' || node.type === 'finalizer') {
       return node.namedChildren.find((c) => c.type === 'block') ?? null;
     }
     return null;

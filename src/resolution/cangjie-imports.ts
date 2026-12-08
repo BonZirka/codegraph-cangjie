@@ -42,7 +42,7 @@ export function extractCangjieImports(content: string): ImportMapping[] {
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
   const re =
-    /^[ \t]*(?:(public|internal|protected|private)[ \t]+)?import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\.\s*\*|\.\s*\{[^}]*\}|[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t]*$/gm;
+    /^[ \t]*(?:(public|internal|protected|private)[ \t]+)?import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\.\s*\*|\.\s*\{[^}]*\}|[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t]*;?[ \t]*$/gm;
   let match: RegExpExecArray | null;
   while ((match = re.exec(stripped)) !== null) {
     const level = match[1] ?? 'private';

@@ -235,6 +235,16 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     return cg.getCallers(node!.id).map((c) => c.node.name);
   };
 
+  it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
+    writeProject({
+      'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',
+      'src/Main.cj': 'package main\n\nimport p.q.*;\n\nfunc use(): Int64 { foo() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'function', 'foo')).toContain('use');
+    await cg.close();
+  });
+
   it('N8: a package imported under an alias is brought as the alias', async () => {
     writeProject({
       'src/a/b/Pkg.cj': 'package a.b\n\npublic func foo(): Int64 { 1 }\n',
