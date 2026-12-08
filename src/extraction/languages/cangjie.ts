@@ -94,11 +94,71 @@ function isLocalDeclaration(node: SyntaxNode): boolean {
   return false;
 }
 
+/** A bare callee sits in a FIELDLESS `postfix_expression` wrapper — unwrap it. */
+function unwrapFieldlessPostfix(n: SyntaxNode | null): SyntaxNode | null {
+  return n && n.type === 'postfix_expression' && n.namedChildCount === 1
+    ? (n.namedChild(0) ?? n)
+    : n;
+}
+
+/** Whether a `variable_declaration` is written `const` — the keyword is an
+ * anonymous token right after any `modifiers`. */
+function isConstDeclaration(node: SyntaxNode): boolean {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (!child) continue;
+    if (child.type === 'modifiers') continue;
+    return child.text === 'const';
+  }
+  return false;
+}
+
+/** The declared access of a declaration node, from its `modifiers` children;
+ * cangjie's default (and explicit `internal`) is module-wide. */
+function declaredVisibility(node: SyntaxNode): 'public' | 'private' | 'protected' | 'internal' {
+  const text = modifierText(node);
+  if (text.includes('public')) return 'public';
+  if (text.includes('private')) return 'private';
+  if (text.includes('protected')) return 'protected';
+  return 'internal';
+}
+
+/**
+ * The `Widget` / `Widget.make` a chained receiver was constructed from —
+ * `Widget().tuned()` / `Widget.make().tuned()`: a capitalized bare call, or a
+ * capitalized class plus one member (the static-factory form). Any other
+ * receiver — an instance chain (`obj.m().n()`), a call result, an index,
+ * a parenthesized value — yields null and keeps the bare member name, exactly
+ * as the lowercase-receiver Java/Kotlin chains do.
+ */
+function cangjieConstructedReceiverText(receiver: SyntaxNode, source: string): string | null {
+  const innerBase = unwrapFieldlessPostfix(getChildByField(receiver, 'base'));
+  if (innerBase?.type === 'identifier' && /^[A-Z]/.test(getNodeText(innerBase, source))) {
+    return getNodeText(innerBase, source);
+  }
+  if (innerBase?.type === 'postfix_expression') {
+    const factoryReceiver = unwrapFieldlessPostfix(getChildByField(innerBase, 'base'));
+    const factoryMember = getChildByField(innerBase, 'suffix');
+    if (
+      factoryReceiver?.type === 'identifier' &&
+      /^[A-Z]/.test(getNodeText(factoryReceiver, source)) &&
+      factoryMember?.type === 'field_access'
+    ) {
+      const memberName = factoryMember.namedChildren.find(
+        (c: SyntaxNode) => c.type === 'identifier',
+      );
+      if (memberName) {
+        return `${getNodeText(factoryReceiver, source)}.${getNodeText(memberName, source)}`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * The callee name a cangjie call resolves as, or undefined when the
  * `postfix_expression` is not a call (its suffix is a member/index read or it
- * is a bare value). The ported body of the shared extractCall branch this
- * file replaces: a call is `postfix_expression` whose `suffix` is a
+ * is a bare value). A call is `postfix_expression` whose `suffix` is a
  * `call_suffix` (or a `quest_access` packing one), a bare callee sits in a
  * FIELDLESS postfix wrapper, and `obj?.m(1)` nests the member under the
  * quest.
@@ -111,12 +171,7 @@ function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined
     suffix.type === 'quest_access' &&
     suffix.namedChildren.some((c: SyntaxNode) => c.type === 'call_suffix');
   if (suffix.type !== 'call_suffix' && !isQuestCall) return undefined;
-  // Unwrap the fieldless postfix wrapper around a bare identifier.
-  const unwrap = (n: SyntaxNode | null): SyntaxNode | null =>
-    n && n.type === 'postfix_expression' && n.namedChildCount === 1
-      ? (n.namedChild(0) ?? n)
-      : n;
-  const base = unwrap(getChildByField(node, 'base'));
+  const base = unwrapFieldlessPostfix(getChildByField(node, 'base'));
   if (!base) return undefined;
 
   let calleeName = '';
@@ -128,7 +183,7 @@ function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined
     // `obj.m(…)`: the receiver's suffix holds the member (`field_access`
     // for `.` — its identifier child; `scope_resolution` for `::`).
     const member = getChildByField(base, 'suffix');
-    const receiver = unwrap(getChildByField(base, 'base'));
+    const receiver = unwrapFieldlessPostfix(getChildByField(base, 'base'));
     const memberNameNode =
       member && (member.type === 'field_access' || member.type === 'scope_resolution')
         ? member
@@ -150,40 +205,13 @@ function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined
         receiver?.type === 'postfix_expression' &&
         getChildByField(receiver, 'suffix')?.type === 'call_suffix'
       ) {
-        // A CONSTRUCTED or fluent receiver: `Widget().tuned()` /
-        // `Widget.make().tuned()`. When the inner call resolves to a
-        // capitalized bare name (the constructor form) or a capitalized
-        // class + one member (the static-factory form), encode
-        // `Widget().tuned` / `Widget.make().tuned` — the
-        // matchDottedCallChain forms (CONSTRUCTS_VIA_BARE_CALL family:
-        // Kotlin/Swift/Scala/Dart) that infer the receiver as the
-        // constructed class (or what the factory returns) and validate
-        // the method on it. Instance chains (`obj.m().n()`) keep the
-        // bare member name, exactly as the lowercase-receiver
-        // Java/Kotlin chains do.
-        const innerBase = unwrap(getChildByField(receiver, 'base'));
-        let innerText: string | null = null;
-        if (
-          innerBase?.type === 'identifier' &&
-          /^[A-Z]/.test(getNodeText(innerBase, source))
-        ) {
-          innerText = getNodeText(innerBase, source);
-        } else if (innerBase?.type === 'postfix_expression') {
-          const factoryReceiver = unwrap(getChildByField(innerBase, 'base'));
-          const factoryMember = getChildByField(innerBase, 'suffix');
-          if (
-            factoryReceiver?.type === 'identifier' &&
-            /^[A-Z]/.test(getNodeText(factoryReceiver, source)) &&
-            factoryMember?.type === 'field_access'
-          ) {
-            const memberName2 = factoryMember.namedChildren.find(
-              (c: SyntaxNode) => c.type === 'identifier',
-            );
-            if (memberName2) {
-              innerText = `${getNodeText(factoryReceiver, source)}.${getNodeText(memberName2, source)}`;
-            }
-          }
-        }
+        // A CONSTRUCTED or fluent receiver (`Widget().tuned()`,
+        // `Widget.make().tuned()`): encode `Widget().tuned` /
+        // `Widget.make().tuned` — the matchDottedCallChain forms
+        // (CONSTRUCTS_VIA_BARE_CALL family: Kotlin/Swift/Scala/Dart) that
+        // infer the receiver as the constructed class (or what the factory
+        // returns) and validate the method on it.
+        const innerText = cangjieConstructedReceiverText(receiver!, source);
         calleeName = innerText ? `${innerText}().${name}` : name;
       } else {
         // A longer chain (`a.b.m()`, `obj.m().n()`) or a package-qualified
@@ -284,28 +312,11 @@ export const cangjieExtractor: LanguageExtractor = {
     return sig;
   },
 
-  getVisibility: (node) => {
-    const text = modifierText(node);
-    if (text.includes('public')) return 'public';
-    if (text.includes('private')) return 'private';
-    if (text.includes('protected')) return 'protected';
-    // Cangjie's default access (and the explicit `internal`) is module-wide,
-    // which for a project-local index is the same as public-in-project.
-    return 'internal';
-  },
+  getVisibility: declaredVisibility,
 
   isStatic: (node) => modifierText(node).includes('static'),
 
-  isConst: (node) => {
-    // `let | var | const` is an anonymous token after any `modifiers`.
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
-      if (!child) continue;
-      if (child.type === 'modifiers') continue;
-      return child.text === 'const';
-    }
-    return false;
-  },
+  isConst: isConstDeclaration,
 
   // `internal` (the default) is visible project-wide — everything but
   // private/protected is a cross-file candidate.
@@ -358,10 +369,14 @@ export const cangjieExtractor: LanguageExtractor = {
     // visibility is what the member inherits. Without it a member of a
     // `private enum` would read as project-visible.
     if (node.type === 'identifier' && node.parent?.type === 'enum_body') {
-      const enumId = ctx.nodeStack[ctx.nodeStack.length - 1];
-      const enumNode = enumId ? ctx.nodes.find((n) => n.id === enumId) : undefined;
+      // An enum constructor (`| A`, `| B(Int64)` — a bare identifier child of
+      // the enum body) carries its enum's visibility (cjls: "constructors
+      // retain the enum's visibility for exports" — D46/N44). The enum
+      // declaration is the body's parent — the `@Macro` wrapper wraps the
+      // declaration, not the body — so the modifiers on it answer directly.
+      const enumNode = node.parent.parent;
       ctx.createNode('enum_member', getNodeText(node, ctx.source), node, {
-        visibility: enumNode?.visibility,
+        visibility: enumNode ? declaredVisibility(enumNode) : undefined,
       });
       return true;
     }
@@ -399,15 +414,7 @@ export const cangjieExtractor: LanguageExtractor = {
     const nameNode = getChildByField(node, 'name');
     const name = nameNode ? getNodeText(nameNode, ctx.source) : '';
     if (name && /^[A-Za-z_]\w*$/.test(name)) {
-      // `let | var | const` is an anonymous token after any `modifiers`.
-      let isConst = false;
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
-        if (!child) continue;
-        if (child.type === 'modifiers') continue;
-        isConst = child.text === 'const';
-        break;
-      }
+      const isConst = isConstDeclaration(node);
       const typeNode = getChildByField(node, 'type');
       const varNode = ctx.createNode(isConst ? 'constant' : 'variable', name, node, {
         signature: typeNode ? getNodeText(typeNode, ctx.source) : undefined,

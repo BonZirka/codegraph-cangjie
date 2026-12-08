@@ -30,6 +30,13 @@ import { ImportMapping, ResolutionContext, ResolvedRef, UnresolvedRef } from './
  */
 export function extractCangjieImports(content: string): ImportMapping[] {
   const mappings: ImportMapping[] = [];
+  const push = (
+    sourcePath: string,
+    level: string,
+    localName: string,
+    exportedName: string,
+    isNamespace: boolean
+  ) => mappings.push({ localName, exportedName, source: sourcePath, isDefault: false, isNamespace, level });
   // Strip comments so `// import foo` doesn't false-match.
   const stripped = content
     .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -44,33 +51,11 @@ export function extractCangjieImports(content: string): ImportMapping[] {
     if (!tail) {
       // Package qualifier under its last segment — or, when that path names
       // no package, the last segment as a plain name of the parent package.
-      mappings.push({
-        localName: source.split('.').pop()!,
-        exportedName: '*',
-        source,
-        isDefault: false,
-        isNamespace: true,
-        level,
-      });
+      push(source, level, source.split('.').pop()!, '*', true);
     } else if (tail === '.*' || tail === '. *') {
-      mappings.push({
-        localName: '*',
-        exportedName: '*',
-        source,
-        isDefault: false,
-        isNamespace: true,
-        level,
-      });
+      push(source, level, '*', '*', true);
     } else if (tail.startsWith('as')) {
-      const alias = tail.split(/\s+/)[1]!;
-      mappings.push({
-        localName: alias,
-        exportedName: '*',
-        source,
-        isDefault: false,
-        isNamespace: true,
-        level,
-      });
+      push(source, level, tail.split(/\s+/)[1]!, '*', true);
     } else {
       // `.{x, y as z}` — named bindings (an alias renames locally, N6).
       const body = tail.replace(/^[^{]*\{/, '').replace(/\}$/, '');
@@ -79,23 +64,9 @@ export function extractCangjieImports(content: string): ImportMapping[] {
         if (!trimmed) continue;
         const alias = trimmed.match(/^(\w+)\s+as\s+(\w+)$/);
         if (alias) {
-          mappings.push({
-            localName: alias[2]!,
-            exportedName: alias[1]!,
-            source,
-            isDefault: false,
-            isNamespace: false,
-            level,
-          });
+          push(source, level, alias[2]!, alias[1]!, false);
         } else if (/^\w+$/.test(trimmed)) {
-          mappings.push({
-            localName: trimmed,
-            exportedName: trimmed,
-            source,
-            isDefault: false,
-            isNamespace: false,
-            level,
-          });
+          push(source, level, trimmed, trimmed, false);
         }
       }
     }
@@ -250,14 +221,11 @@ function cangjiePackageNames(
     for (const m of context.getImportMappings(file, 'cangjie')) {
       // A plain (private) import is not exported (N11).
       if ((m.level ?? 'private') === 'private') continue;
-      const rank = CANGJIE_VISIBILITY_RANK[m.level ?? 'private'] ?? 0;
       if (m.localName === '*') {
         // Glob re-export: every name the source package shows (N29), none
         // narrower than this import's level (N37).
         for (const [name, entries] of cangjiePackageNames(m.source, context, refFile, viewerPkg, visited)) {
-          for (const entry of entries) {
-            if (rank <= (CANGJIE_VISIBILITY_RANK[entry.level] ?? 0)) add(name, entry);
-          }
+          for (const entry of cangjieAtLevel(entries, m.level ?? 'private')) add(name, entry);
         }
       } else {
         // A name (or aliased name) re-export: only the alias is exported
@@ -269,9 +237,12 @@ function cangjiePackageNames(
         const target = cangjieTargetPackage(m, context);
         if (target) {
           const defName = m.exportedName === '*' ? m.source.split('.').pop()! : m.exportedName;
-          for (const entry of cangjiePackageNames(target, context, refFile, viewerPkg, visited).get(defName) ?? []) {
+          for (const entry of cangjieAtLevel(
+            cangjiePackageNames(target, context, refFile, viewerPkg, visited).get(defName),
+            m.level ?? 'private'
+          )) {
             if (entry.node.kind === 'enum_member') continue;
-            if (rank <= (CANGJIE_VISIBILITY_RANK[entry.level] ?? 0)) add(m.localName, entry);
+            add(m.localName, entry);
           }
         }
       }
@@ -428,19 +399,8 @@ export function resolveCangjieImportedReference(
       resolvedBy: 'import',
     };
   }
-  if (imported.length > 0) {
-    // One target of any kind resolves (cjls: size == 1 → Found); several
-    // same-named targets resolve only when they are all functions (N14's
-    // overload gather — and then unique-or-drop, since a graph edge picks
-    // one); otherwise the use is ambiguous (N33) — no edge.
-    const distinct = [...new Map(imported.map((c) => [c.node.id, c])).values()];
-    if (
-      distinct.length === 1 ||
-      imported.every((c) => c.node.kind === 'function' || c.node.kind === 'method')
-    ) {
-      return resolveUnique(distinct);
-    }
-    return null;
-  }
-  return null;
+  // One target of any kind resolves (cjls: size == 1 → Found); several
+  // same-named targets are ambiguous (N33) — unique-or-drop even when they
+  // are all functions (N14's overloads), since a graph edge would pick one.
+  return imported.length > 0 ? resolveUnique(imported) : null;
 }
