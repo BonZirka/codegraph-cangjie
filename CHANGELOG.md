@@ -63,6 +63,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
 
+### New Features
+- Cangjie (仓颉) is now a supported language: `.cj` files are indexed with classes, structs, interfaces, enums, constructors, macro decorators and package-model imports, and calls resolve across files the way the language server does.
 ### Fixes
 
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
@@ -1363,6 +1365,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A built-in method call such as `list.map()` or `cache.get()` on an untyped value no longer links to a same-named project method, and `this.#field.method()` resolves on the field's type. Thanks @bompus for the report and @danusha2345. (#1987)
 - Python and Go methods passed as values (`executor.submit(self.store.fetch)`) now appear in callers and impact results. Thanks @JosefAschauer. (#1820)
 - Methods called by a base class outside the index (React lifecycle methods, a stream's `_transform`, NestJS hooks) are no longer reported as dead code. Thanks @inth3shadows for the report and @danusha2345. (#1973)
+||||||| parent of 2795b947 (docs(grammars): cangjie provenance and parse-health census)
 
 ## [1.6.0] - 2026-08-26
 

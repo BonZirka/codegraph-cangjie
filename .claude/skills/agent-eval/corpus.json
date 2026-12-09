@@ -607,5 +607,28 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "Cangjie": [
+    {
+      "name": "cjbind",
+      "repo": "https://github.com/cjbind/cjbind",
+      "size": "Small",
+      "files": "~60",
+      "question": "How does a C header binding reach the cangjie FFI declaration that loads it at runtime?"
+    },
+    {
+      "name": "cangjie_stdx",
+      "repo": "https://github.com/cangjielanguage/cangjie_stdx",
+      "size": "Medium",
+      "files": "~400",
+      "question": "How does a collection operation reach the iterator implementation backing it?"
+    },
+    {
+      "name": "cangjie_runtime",
+      "repo": "https://github.com/cangjielanguage/cangjie_runtime",
+      "size": "Large",
+      "files": "~2000",
+      "question": "How does a scheduler entry point reach the worker implementation it dispatches to?"
+    }
   ]
 }

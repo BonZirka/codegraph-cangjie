@@ -1,0 +1,505 @@
+/**
+ * Cangjie end-to-end resolution tests.
+ *
+ * Cangjie imports name PACKAGES (dotted paths resolved against the `package`
+ * declaration of the indexed files), not file paths. Pins the three
+ * reachability rules plus same-package visibility:
+ *   - `import a.b`      → qualified access `b.foo()`
+ *   - `import a.b.*`    → bare `foo()`
+ *   - `import a.b.{foo as bar}` → bare `bar()`
+ *   - same package      → sibling files' top-level names, no import
+ * and the file→namespace import edge.
+ */
+import { describe, it, expect, beforeAll, afterEach } from 'vitest';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import { CodeGraph } from '../src';
+import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
+
+beforeAll(async () => {
+  await initGrammars();
+  await loadAllGrammars();
+});
+
+describe('Cangjie package-import resolution', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  function writeProject(files: Record<string, string>): void {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cangjie-'));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+  }
+
+  it('resolves a qualified call through import a.b (b.foo())', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic func foo(): Int64 { 1 }\n',
+      'src/c/d/User.cj': [
+        'package c.d',
+        '',
+        'import a.b',
+        '',
+        'main() {',
+        '    let x = b.foo()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+
+    const foo = cg.getNodesByKind('function').find((n) => n.name === 'foo');
+    expect(foo).toBeDefined();
+    const callers = cg.getCallers(foo!.id).map((c) => c.node.name);
+    expect(callers).toContain('main');
+    await cg.close();
+  });
+
+  it('resolves a bare call through import a.b.*', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic func star(): Int64 { 1 }\n',
+      'src/c/d/User.cj': [
+        'package c.d',
+        '',
+        'import a.b.*',
+        '',
+        'main() {',
+        '    let x = star()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+
+    const star = cg.getNodesByKind('function').find((n) => n.name === 'star');
+    expect(star).toBeDefined();
+    const callers = cg.getCallers(star!.id).map((c) => c.node.name);
+    expect(callers).toContain('main');
+    await cg.close();
+  });
+
+  it('resolves an aliased binding import a.b.{foo as bar}', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic func foo(): Int64 { 1 }\n',
+      'src/c/d/User.cj': [
+        'package c.d',
+        '',
+        'import a.b.{foo as bar}',
+        '',
+        'main() {',
+        '    let x = bar()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+
+    const foo = cg.getNodesByKind('function').find((n) => n.name === 'foo');
+    expect(foo).toBeDefined();
+    const callers = cg.getCallers(foo!.id).map((c) => c.node.name);
+    expect(callers).toContain('main');
+    await cg.close();
+  });
+
+  it('resolves same-package siblings without any import', async () => {
+    writeProject({
+      'src/a/b/One.cj': 'package a.b\n\npublic func one(): Int64 { 1 }\n',
+      'src/a/b/Two.cj': [
+        'package a.b',
+        '',
+        'main() {',
+        '    let x = one()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+
+    const one = cg.getNodesByKind('function').find((n) => n.name === 'one');
+    expect(one).toBeDefined();
+    const callers = cg.getCallers(one!.id).map((c) => c.node.name);
+    expect(callers).toContain('main');
+    await cg.close();
+  });
+
+  it('links an extend member call and a same-file method call', async () => {
+    writeProject({
+      'src/x/Ext.cj': [
+        'package x',
+        '',
+        'class Widget {',
+        '    func base(): Int64 { 1 }',
+        '}',
+        '',
+        'extend Widget {',
+        '    func tuned(): Int64 { 2 }',
+        '}',
+        '',
+        'main() {',
+        '    let w = Widget()',
+        '    let a = w.base()',
+        '    let b = w.tuned()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+
+    const base = cg.getNodesByKind('method').find((n) => n.name === 'base');
+    const tuned = cg.getNodesByKind('method').find((n) => n.name === 'tuned');
+    expect(base).toBeDefined();
+    expect(tuned).toBeDefined();
+    expect(cg.getCallers(base!.id).map((c) => c.node.name)).toContain('main');
+    expect(cg.getCallers(tuned!.id).map((c) => c.node.name)).toContain('main');
+    await cg.close();
+  });
+});
+
+describe('Cangjie constructed/factory chain resolution', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  it('resolves Widget().tuned() and Widget.make().tuned() (matchDottedCallChain)', async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cangjie-'));
+    fs.writeFileSync(
+      path.join(tmpDir, 'Chains.cj'),
+      [
+        'package x',
+        '',
+        'class Widget {',
+        '    Widget() {}',
+        '    static func make(): Widget { Widget() }',
+        '    func tuned(): Int64 { 2 }',
+        '}',
+        '',
+        'main() {',
+        '    let a = Widget().tuned()',
+        '    let b = Widget.make().tuned()',
+        '}',
+      ].join('\n'),
+    );
+    const cg = CodeGraph.initSync(tmpDir);
+    await cg.indexAll();
+
+    const tuned = cg.getNodesByKind('method').find((n) => n.name === 'tuned');
+    expect(tuned).toBeDefined();
+    const callerNames = cg.getCallers(tuned!.id).map((c) => c.node.name);
+    // Both chain spellings resolve to the same constructor-receiver inference.
+    expect(callerNames).toContain('main');
+    expect(callerNames).toHaveLength(1);
+    await cg.close();
+  });
+});
+
+/**
+ * Parity with cjls's own import-resolution corpus (modules/loupe/src/hir/
+ * imports_test.cj) — the rules the language server pins, N-numbered against
+ * the spec: package-vs-name paths (N30), aliases (N6/N8), enum constructors
+ * riding their enum only (N38/N44), re-export levels and chains (N11/N28/
+ * N29/N32/N37), own-name shadowing and ambiguity (N13/N33).
+ */
+describe('Cangjie import semantics (cjls imports_test parity)', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  function writeProject(files: Record<string, string>): void {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cangjie-'));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+  }
+
+  async function indexOfProject() {
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    return cg;
+  }
+
+  const callersOf = (cg: CodeGraph, kind: string, name: string) => {
+    const node = cg.getNodesByKind(kind as never).find((n) => n.name === name);
+    expect(node).toBeDefined();
+    return cg.getCallers(node!.id).map((c) => c.node.name);
+  };
+
+  it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
+    writeProject({
+      'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',
+      'src/Main.cj': 'package main\n\nimport p.q.*;\n\nfunc use(): Int64 { foo() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'function', 'foo')).toContain('use');
+    await cg.close();
+  });
+
+  it('N8: a package imported under an alias is brought as the alias', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic func foo(): Int64 { 1 }\n',
+      'src/c/d/User.cj': 'package c.d\n\nimport a.b as z\n\nmain() { let x = z.foo() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'function', 'foo')).toContain('main');
+    await cg.close();
+  });
+
+  it('N30: a path is a package before it is a declaration', async () => {
+    writeProject({
+      // package m.p.q exists AND m.p declares `q` — the package wins.
+      'src/p/q/q.cj': 'package m.p.q\n\npublic func f(): Int64 { 2 }\n',
+      'src/p/p.cj': 'package m.p\n\npublic func q(): Int64 { 1 }\n',
+      'src/main.cj': 'package m\n\nimport m.p.q\n\nmain() { let x = q.f() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'function', 'f')).toContain('main');
+    await cg.close();
+  });
+
+  it('N38: an enum constructor is not imported by its name', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic enum Color { | Red | Green }\n',
+      'src/main.cj': 'package m\n\nimport a.b.Red\n\nmain() { let c = Red }\n',
+    });
+    const cg = await indexOfProject();
+    const red = cg.getNodesByKind('enum_member' as never).find((n) => n.name === 'Red');
+    expect(red).toBeDefined();
+    // cjls: 'Red' is not accessible in package 'a.b' — ctors come only with
+    // their enum. No edge rather than a wrong one.
+    expect(cg.getCallers(red!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N44/N73: a glob brings the enum constructors with their enum', async () => {
+    writeProject({
+      'src/a/b/Pkg.cj': 'package a.b\n\npublic enum Color { | Red | Green }\n',
+      'src/main.cj': [
+        'package m',
+        '',
+        'import a.b.*',
+        '',
+        'main() {',
+        '    let c = Color.Red',
+        '    match (c) { case Red => 0 }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'enum_member', 'Red')).toContain('main');
+    await cg.close();
+  });
+
+  it('N28: re-exports chain across packages', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X\n',
+      'src/c/c.cj': 'package m.c\n\npublic import m.b.X\n',
+      'src/main.cj': 'package m\n\nimport m.c.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'class', 'X')).toContain('main');
+    await cg.close();
+  });
+
+  it('N11: a plain import is not re-exported', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\nimport m.a.X\n',
+      'src/main.cj': 'package m\n\nimport m.b.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    const x = cg.getNodesByKind('class' as never).find((n) => n.name === 'X');
+    expect(x).toBeDefined();
+    expect(cg.getCallers(x!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N29: a glob brings what the package re-exports', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.*\n\npublic class Y {}\n',
+      'src/main.cj': [
+        'package m',
+        '',
+        'import m.b.*',
+        '',
+        'main() {',
+        '    let x = X()',
+        '    let y = Y()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'class', 'X')).toContain('main');
+    expect(callersOf(cg, 'class', 'Y')).toContain('main');
+    await cg.close();
+  });
+
+  it('N32: a re-export under an alias exports the alias, not the original name', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X as Y\n',
+      'src/main.cj': [
+        'package m',
+        '',
+        'import m.b.*',
+        '',
+        'main() {',
+        '    let y = Y()',
+        '    let x = X()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'class', 'X')).toContain('main'); // via Y only
+    // X itself is not exported by m.b — the bare X in main stays unresolved.
+    const xCallers = callersOf(cg, 'class', 'X');
+    expect(xCallers).toEqual(['main']);
+    const y = cg.getNodesByKind('class' as never).filter((n) => n.name === 'Y');
+    expect(y).toEqual([]); // no class named Y — the alias binds X's node
+    await cg.close();
+  });
+
+  it('N37: a re-export narrower than the declaration brings nothing', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\nclass X {}\n', // internal
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X\n',
+      'src/main.cj': 'package m\n\nimport m.b.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    const x = cg.getNodesByKind('class' as never).find((n) => n.name === 'X');
+    expect(x).toBeDefined();
+    expect(cg.getCallers(x!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N33: a package that both declares and re-exports a name is ambiguous at the use', async () => {
+    writeProject({
+      'src/a/a.cj': 'package m.a\n\npublic class X {}\n',
+      'src/b/b.cj': 'package m.b\n\npublic import m.a.X\n\npublic class X {}\n',
+      'src/main.cj': 'package m\n\nimport m.b.X\n\nmain() { let x = X() }\n',
+    });
+    const cg = await indexOfProject();
+    const xs = cg.getNodesByKind('class' as never).filter((n) => n.name === 'X');
+    expect(xs).toHaveLength(2);
+    // cjls: Resolution.Ambiguous — no edge rather than an arbitrary one.
+    for (const x of xs) expect(cg.getCallers(x.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N13: a private declaration is visible from its own file alone', async () => {
+    writeProject({
+      'src/a/One.cj': 'package m.a\n\nprivate func secret(): Int64 { 1 }\n\nfunc use(): Int64 { secret() }\n',
+      'src/a/Two.cj': 'package m.a\n\nmain() { let x = secret() }\n',
+    });
+    const cg = await indexOfProject();
+    const callers = callersOf(cg, 'function', 'secret');
+    expect(callers).toContain('use'); // own file sees it
+    expect(callers).not.toContain('main'); // a sibling file does not
+    await cg.close();
+  });
+});
+
+/**
+ * Visibility RELATIONS, confirmed against the cjc 1.0.5 compiler (harness
+ * rules R20, R21): `internal` is seen by the declaring package and its
+ * DESCENDANTS only — a parent or sibling package does not see it (N2/N10);
+ * `protected` is seen anywhere in the same module. The compiler also rejects
+ * a public declaration exposing an internal/protected type, so fixtures keep
+ * the using declarations internal.
+ */
+describe('Cangjie visibility relations (compiler-confirmed)', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  function writeProject(files: Record<string, string>): void {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cangjie-'));
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+  }
+
+  const user = (pkg: string, imp: string) =>
+    ['package ' + pkg, '', imp, '', 'func make(): Int64 { T() }', ''].join('\n');
+
+  it('N2: internal is seen by a child package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nclass T { init() {} }\n',
+      'src/a/b/y.cj': user('m.a.b', 'import m.a.*'), // m.a.b is a child of m.a
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id).map((c) => c.node.name)).toContain('make');
+    await cg.close();
+  });
+
+  it('N10: internal is not seen by a parent package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nclass T { init() {} }\n',
+      'src/u/y.cj': user('m.u', 'import m.a.*'), // m.u is a PARENT-side sibling of m.a
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('internal is not seen by a sibling package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nclass T { init() {} }\n',
+      'src/b/y.cj': user('m.b', 'import m.a.*'), // m.b is a sibling of m.a
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id)).toEqual([]);
+    await cg.close();
+  });
+
+  it('N10: protected is seen by a parent-side package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nprotected class T { init() {} }\n',
+      'src/u/y.cj': user('m.u', 'import m.a.*'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id).map((c) => c.node.name)).toContain('make');
+    await cg.close();
+  });
+
+  it('protected is seen by a sibling package', async () => {
+    writeProject({
+      'src/a/x.cj': 'package m.a\n\nprotected class T { init() {} }\n',
+      'src/b/y.cj': user('m.b', 'import m.a.*'),
+    });
+    const cg = CodeGraph.initSync(tmpDir!);
+    await cg.indexAll();
+    const t = cg.getNodesByKind('class' as never).find((n) => n.name === 'T');
+    expect(t).toBeDefined();
+    expect(cg.getCallers(t!.id).map((c) => c.node.name)).toContain('make');
+    await cg.close();
+  });
+});

@@ -11,6 +11,7 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
+import { extractCangjieImports, resolveCangjieImportedReference } from './cangjie-imports';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
 import { resolveWorkspaceImport, workspaceImportTargets, type WorkspaceImportTargets } from './workspace-packages';
@@ -81,6 +82,10 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   astro: ['.ts', '.js', '.astro', '.tsx', '.jsx', '/index.ts', '/index.js', '/index.astro'],
   python: ['.py', '/__init__.py'],
   go: ['.go'],
+  // Cangjie imports name packages, not files — the file-based path never
+  // applies (resolution goes through package-declared file sets), but keep
+  // the language listed so the generic chain can short-circuit cleanly.
+  cangjie: ['.cj'],
   rust: ['.rs', '/mod.rs'],
   java: ['.java'],
   c: ['.h', '.c'],
@@ -2351,6 +2356,8 @@ export function extractImportMappings(
     return extractGoImports(content);
   } else if (language === 'java' || language === 'kotlin') {
     return extractJavaImports(content);
+  } else if (language === 'cangjie') {
+    return extractCangjieImports(content);
   } else if (language === 'php') {
     return extractPHPImports(content);
   } else if (language === 'c' || language === 'cpp') {
@@ -2801,6 +2808,7 @@ function extractJavaImports(content: string): ImportMapping[] {
   }
   return mappings;
 }
+
 
 /**
  * Extract PHP import mappings (use statements)
@@ -3752,6 +3760,17 @@ export function resolveViaImport(
     if (javaResult) return javaResult;
   }
 
+  // Cangjie: imports are PACKAGE paths, not file paths — `import a.b.c`
+  // qualifies members (`c.foo()`), `import a.b.c.*` / `import a.b.{x}` bind
+  // names bare, and files of the SAME package see each other's top-level
+  // names without any import at all. Resolve all three against the files
+  // whose `package` declaration spells the path (the extractor indexes one
+  // namespace node per file for it).
+  if (ref.language === 'cangjie') {
+    const cjResult = resolveCangjieImportedReference(ref, imports, context);
+    if (cjResult) return cjResult;
+  }
+
   // Python qualified access through an imported MODULE: `certs.where()` after
   // `from . import certs`, `mod.func()` after `import mod`. The receiver names a
   // submodule (a file), not a symbol, so the generic symbol lookup below would
@@ -4641,6 +4660,7 @@ function resolveJavaImportedReference(
   }
   return null;
 }
+
 
 /**
  * Resolve a Go cross-package qualified reference (`pkga.FuncX`) by matching

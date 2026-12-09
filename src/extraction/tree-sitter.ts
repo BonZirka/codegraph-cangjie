@@ -962,7 +962,7 @@ export class TreeSitterExtractor {
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
   // Same-file reads of file-scope const/var symbols → `references` edges so impact analysis catches
   // value consumers ("change this constant/table, affect its readers").
-  private static readonly VALUE_REF_LANGS = new Set<string>(['typescript', 'javascript', 'tsx', 'jsx', 'arkts', 'go', 'python', 'rust', 'ruby', 'c', 'java', 'csharp', 'php', 'scala', 'kotlin', 'swift', 'dart', 'pascal']);
+  private static readonly VALUE_REF_LANGS = new Set<string>(['typescript', 'javascript', 'tsx', 'jsx', 'arkts', 'go', 'python', 'rust', 'ruby', 'c', 'java', 'csharp', 'php', 'scala', 'kotlin', 'swift', 'dart', 'pascal', 'cangjie']);
   private static readonly MAX_VALUE_REF_NODES = 20_000;
   private readonly valueRefsEnabled = process.env.CODEGRAPH_VALUE_REFS !== '0';
   private fileScopeValues = new Map<string, string>();
@@ -6244,6 +6244,19 @@ export class TreeSitterExtractor {
       return;
     }
 
+    // Cangjie: a call is a `postfix_expression` whose `suffix` field is a
+    // call_suffix — `f(1)`, `obj.m(1)`, `Pkg.T.m(1)`, and the trailing-lambda
+    // form `f() { … }` (the lambda sits INSIDE the call_suffix, so the walker
+    // attributes its calls to the same caller; nested calls in the arguments
+    // walk too). Member reads (`Color.Red`), index access and `?.` have a
+    // different suffix node and return early — they are not calls. `Int64(x)`
+    // conversions parse as a distinct type_conversion_expression and never get
+    // here; `spawn { … }` is not a call either.
+    //
+    // Two grammar quirks the shapes below absorb: a bare callee/identifier is
+    // wrapped in a FIELDLESS postfix_expression (the plain-_primary_expression
+    // production has no base/suffix fields), and `obj?.m(1)` puts BOTH the
+    // member and the call inside one quest_access suffix.
     // Ruby `call` nodes use `receiver` + `method` fields (tree-sitter-ruby), not
     // the `object`/`name`/`function` fields the branches below expect — so
     // without this they fell through to the generic path, which took the
@@ -6664,6 +6677,26 @@ export class TreeSitterExtractor {
         }
       }
     } else {
+      // A language that names its own callee owns the rest of this path: the
+      // hook decides, per `callTypes` node, whether it is a call (the name) or
+      // not (undefined — cangjie's `postfix_expression` is also a member
+      // read), and extractCall owns the emission, here and in the body
+      // walker's fallback below. No generic fall-through: the language's
+      // shapes are not the ones the branches under `func` read, so a node the
+      // hook declines must not be re-read as a TS-style callee.
+      if (this.extractor!.extractBareCall) {
+        const named = this.extractor!.extractBareCall(node, this.source);
+        if (named && callerId) {
+          this.unresolvedReferences.push({
+            fromNodeId: callerId,
+            referenceName: named,
+            referenceKind: 'calls',
+            line: node.startPosition.row + 1,
+            column: node.startPosition.column,
+          });
+        }
+        return;
+      }
       let func = getChildByField(node, 'function') || node.namedChild(0);
       if (func && (this.language === 'typescript' || this.language === 'tsx' || this.language === 'arkts')) {
         const peeled = peelTsPrefixedCallee(func);
@@ -8386,6 +8419,35 @@ export class TreeSitterExtractor {
               getChildByField(node, 'right')
             );
           }
+        }
+      }
+
+      // Cangjie enum-constructor uses in patterns: `case Red(x)`,
+      // `case Color.Green`, and the bare `case Red` — which the grammar
+      // parses as a var_binding_pattern because it cannot tell a constructor
+      // from a fresh binding. The ref is emitted either way and RESOLUTION
+      // reclassifies it, exactly as cjls's lookUp does: a visible constructor
+      // makes it a ctor use; a name nothing declares (a real fresh binding)
+      // leaves a dead ref, which costs nothing. A bare `Color.Red` member
+      // read stays reference-free (the tree cannot tell a property from a
+      // ctor there — ADR-0105's split).
+      if (
+        this.language === 'cangjie' &&
+        (nodeType === 'enum_constructor' || nodeType === 'case_pattern') &&
+        this.nodeStack.length > 0
+      ) {
+        const ctorNode =
+          nodeType === 'enum_constructor'
+            ? node
+            : node.namedChildren.find((c: SyntaxNode) => c.type === 'var_binding_pattern');
+        if (ctorNode) {
+          this.unresolvedReferences.push({
+            fromNodeId: this.nodeStack[this.nodeStack.length - 1]!,
+            referenceName: getNodeText(ctorNode, this.source),
+            referenceKind: 'references',
+            line: ctorNode.startPosition.row + 1,
+            column: ctorNode.startPosition.column,
+          });
         }
       }
 
