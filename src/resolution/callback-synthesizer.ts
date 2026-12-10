@@ -3360,6 +3360,43 @@ async function rnCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield):
   return edges;
 }
 
+async function cangjieFfiEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned255 = 0;
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const foreign: Node[] = [];
+  for (const n of (ctx.iterateNodesByKind?.('function') ?? ctx.getNodesByKind('function'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    if (n.language === 'cangjie' && (n.decorators ?? []).includes('foreign')) foreign.push(n);
+  }
+  if (foreign.length === 0) return edges;
+  const nativeByName = new Map<string, Node[]>();
+  for (const n of (ctx.iterateNodesByKind?.('function') ?? ctx.getNodesByKind('function'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    if (n.language !== 'c' && n.language !== 'cpp') continue;
+    const arr = nativeByName.get(n.name);
+    if (arr) arr.push(n);
+    else nativeByName.set(n.name, [n]);
+  }
+  for (const fn of foreign) {
+    const matches = nativeByName.get(fn.name);
+    if (!matches || matches.length === 0) continue;
+    for (const native of matches) {
+      const key = `${fn.id}>${native.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: fn.id,
+        target: native.id,
+        kind: 'calls',
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'cangjie-ffi', via: fn.name },
+      });
+    }
+  }
+  return edges;
+}
+
 async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
@@ -5402,6 +5439,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
     run: (q, _c, y) => mybatisJavaXmlEdges(q, y),
   },
   { name: 'ginEdges', gate: (has) => has('go'), run: (q, c, y) => ginMiddlewareChainEdges(q, c, y) },
+  { name: 'cangjieFfiEdges', gate: (has) => has('cangjie') && (has('c') || has('cpp')), run: (_q, c, y) => cangjieFfiEdges(c, y) },
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },

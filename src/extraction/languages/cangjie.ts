@@ -44,6 +44,9 @@ import type { LanguageExtractor } from '../tree-sitter-types';
 
 const NON_CLASS_RETURN_TYPES = new Set(['Unit', 'Nothing']);
 
+/** Decorator marking a `foreign func` — a declaration of a C function. */
+const CANGJIE_FOREIGN_MARKER = 'foreign';
+
 /** The text of every `modifiers` child of `node` concatenated ("" when none). */
 function modifierText(node: SyntaxNode): string {
   let text = '';
@@ -372,6 +375,25 @@ export const cangjieExtractor: LanguageExtractor = {
   // lookUp does: a visible constructor makes it a ctor use; a name nothing
   // declares (a real fresh binding) leaves a dead ref, which costs nothing.
   visitNode: (node, ctx) => {
+    // `foreign func f(...)` and the `foreign { … }` block of them: C
+    // declarations the compiler links against, with no cangjie body. Each
+    // inner function_definition extracts as a function marked 'foreign' so
+    // the FFI synthesizer can pair it with the same-named C/C++
+    // definition; nothing inside needs walking (there are no bodies).
+    if (node.type === 'foreign_declaration') {
+      const body = node.namedChildren.find((c) => c.type === 'declaration_body');
+      const decls = body
+        ? body.namedChildren.filter((c) => c.type === 'function_definition')
+        : node.namedChildren.filter((c) => c.type === 'function_definition');
+      for (const fn of decls) {
+        const nameNode = fn.childForFieldName('name');
+        if (!nameNode) continue;
+        ctx.createNode('function', getNodeText(nameNode, ctx.source), fn, {
+          decorators: [CANGJIE_FOREIGN_MARKER],
+        });
+      }
+      return true;
+    }
     // An enum constructor (`| A`, `| B(Int64)` — a bare identifier child of
     // the enum body) carries its enum's visibility (cjls: "constructors
     // retain the enum's visibility for exports" — D46/N44): the enum is on

@@ -303,6 +303,38 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a foreign func extracts marked and links to its C implementation', async () => {
+    writeProject({
+      'src/ffi.cj': [
+        'package a',
+        '',
+        'foreign func c_close(fd: Int32): Int32',
+        '',
+        'foreign {',
+        '    func c_open(path: CString): Int32',
+        '}',
+      ].join('\n'),
+      'src/nat.c': 'int c_close(int fd) { return 0; }\nint c_open(const char* path) { return 1; }\n',
+    });
+    const cg = await indexOfProject();
+    const foreign = (name: string) =>
+      cg.getNodesByKind('function').find((n) => n.name === name && n.language === 'cangjie');
+    const native = (name: string) =>
+      cg.getNodesByKind('function').find((n) => n.name === name && n.language === 'c');
+    const closeJ = foreign('c_close');
+    const closeC = native('c_close');
+    expect(closeJ).toBeDefined();
+    expect(closeJ!.decorators).toContain('foreign');
+    expect(closeC).toBeDefined();
+    expect(cg.getOutgoingEdges(closeJ!.id, ['calls']).some((e) => e.target === closeC!.id)).toBe(true);
+    const openJ = foreign('c_open');
+    const openC = native('c_open');
+    expect(openJ).toBeDefined();
+    expect(openJ!.decorators).toContain('foreign');
+    expect(cg.getOutgoingEdges(openJ!.id, ['calls']).some((e) => e.target === openC!.id)).toBe(true);
+    await cg.close();
+  });
+
   it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
     writeProject({
       'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',
