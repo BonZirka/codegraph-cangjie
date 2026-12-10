@@ -41,8 +41,12 @@ export function extractCangjieImports(content: string): ImportMapping[] {
   const stripped = content
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
+  // The path may be organization-qualified — `org::pkg.sub`, one `::` after
+  // the first segment; the namespace carries the spelling verbatim, so the
+  // mapping keeps it too (an `org::a.b` and an `a.b` are DIFFERENT packages,
+  // the organization is part of the path).
   const re =
-    /^[ \t]*(?:(public|internal|protected|private)[ \t]+)?import\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\.\s*\*|\.\s*\{[^}]*\}|[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t]*;?[ \t]*$/gm;
+    /^[ \t]*(?:(public|internal|protected|private)[ \t]+)?import\s+((?:[A-Za-z_]\w*::)?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(\.\s*\*|\.\s*\{[^}]*\}|[ \t]+as[ \t]+[A-Za-z_]\w*)?[ \t]*;?[ \t]*$/gm;
   let match: RegExpExecArray | null;
   while ((match = re.exec(stripped)) !== null) {
     const level = match[1] ?? 'private';
@@ -292,6 +296,13 @@ export function resolveCangjieImportedReference(
     return null;
   }
 
+  // The viewing package (the ref's own), for the compiler-confirmed relation
+  // matrix on `internal`/`protected` visibility.
+  const ownNs = context
+    .getNodesInFile(refFile)
+    .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
+  const viewerPkg = ownNs?.name ?? null;
+
   const resolveUnique = (candidates: CangjieScopedName[]): ResolvedRef | null => {
     const distinct = [...new Map(candidates.map((c) => [c.node.id, c])).values()];
     // One target — or several same-named FUNCTIONS (overloads, N5/N14), where
@@ -309,12 +320,45 @@ export function resolveCangjieImportedReference(
   const importedFunctionTargets = (candidates: CangjieScopedName[]): CangjieScopedName[] =>
     candidates.filter((c) => c.node.kind === 'function' || c.node.kind === 'method');
 
-  // The viewing package (the ref's own), for the compiler-confirmed relation
-  // matrix on `internal`/`protected` visibility.
-  const ownNs = context
-    .getNodesInFile(refFile)
-    .find((n) => n.kind === 'namespace' && n.language === 'cangjie');
-  const viewerPkg = ownNs?.name ?? null;
+  // A fully-qualified organization-spelled reference — `org::pkg.Type.make()`
+  // or `org::pkg.func()` — names its package with the `::` separator and needs
+  // no import. The longest `::`-bearing prefix that names an indexed package
+  // leads; the remaining segments are the name within it, then its members.
+  if (ref.referenceName.includes('::')) {
+    const segments = ref.referenceName.split('.');
+    for (let cut = segments.length - 1; cut >= 1; cut--) {
+      const pkg = segments.slice(0, cut).join('.');
+      if (!pkg.includes('::') || !cangjieNamespaceExists(pkg, context)) continue;
+      const rest = segments.slice(cut);
+      const first = rest[0]!.replace(/\(.*$/, '');
+      const names = cangjieOwnNames(pkg, context, refFile, viewerPkg).get(first);
+      if (!names || names.length === 0) continue;
+      if (rest.length === 1) {
+        const resolved = resolveUnique(names);
+        if (resolved) return resolved;
+        continue;
+      }
+      // More segments: the first names a type, the next its member.
+      const typeNode = names.find((n) =>
+        ['class', 'struct', 'interface', 'enum', 'type_alias'].includes(n.node.kind)
+      )?.node;
+      if (!typeNode) continue;
+      const memberName = rest[1]!.replace(/\(.*$/, '');
+      const member = context
+        .getNodesByName(memberName)
+        .find(
+          (n) =>
+            n.filePath === typeNode.filePath &&
+            n.language === 'cangjie' &&
+            ['method', 'function', 'property', 'constructor'].includes(n.kind)
+        );
+      if (member) {
+        return { original: ref, targetNodeId: member.id, confidence: 0.85, resolvedBy: 'import' };
+      }
+      continue;
+    }
+    return null;
+  }
 
   // Qualified access through a package qualifier: `c.foo()` after
   // `import a.b.c` (or `... as c`) — the member among the package's names,

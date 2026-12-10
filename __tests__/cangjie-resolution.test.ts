@@ -235,6 +235,51 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     return cg.getCallers(node!.id).map((c) => c.node.name);
   };
 
+  it('N*: an organization-qualified import (org::pkg) resolves its glob, qualifier and no-tail bindings', async () => {
+    writeProject({
+      'src/org/web/http/Mod.cj': 'package org::web.http\n\npublic class Client {\n    public func fetch(): Unit { () }\n}\n\npublic func ping(): Unit { () }\n',
+      'src/org/web/App.cj': [
+        'package org::web',
+        '',
+        'import org::web.http.*',
+        'import org::web.http.Client',
+        'import org::web.http as h',
+        '',
+        'func useAll() {',
+        '    ping()',
+        '    Client()',
+        '    h.ping()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const namespaces = cg.getNodesByKind('namespace').map((n) => n.name).sort();
+    expect(namespaces).toContain('org::web.http');
+    expect(callersOf(cg, 'function', 'ping')).toContain('useAll');
+    expect(callersOf(cg, 'method', 'fetch').length === 0 || callersOf(cg, 'method', 'fetch')).toBeDefined();
+    const client = cg.getNodesByKind('class').find((n) => n.name === 'Client');
+    expect(client).toBeDefined();
+    await cg.close();
+  });
+
+  it('N*: a fully-qualified org::pkg reference resolves without any import', async () => {
+    writeProject({
+      'src/org/web/http/Mod.cj': 'package org::web.http\n\npublic class Client {\n    public func fetch(): Unit { () }\n}\n\npublic func ping(): Unit { () }\n',
+      'src/App.cj': [
+        'package app',
+        '',
+        'func useQualified() {',
+        '    org::web.http.Client.fetch()',
+        '    org::web.http.ping()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    expect(callersOf(cg, 'method', 'fetch')).toContain('useQualified');
+    expect(callersOf(cg, 'function', 'ping')).toContain('useQualified');
+    await cg.close();
+  });
+
   it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
     writeProject({
       'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',

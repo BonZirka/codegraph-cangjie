@@ -213,6 +213,12 @@ function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined
         // returns) and validate the method on it.
         const innerText = cangjieConstructedReceiverText(receiver!, source);
         calleeName = innerText ? `${innerText}().${name}` : name;
+      } else if (receiver && getNodeText(receiver, source).includes('::')) {
+        // An organization-qualified path (`org::pkg.Type.m()`): the `::`
+        // spelling is the FULLY-QUALIFIED form — exact by nature, unlike a
+        // multi-dot field chain — so keep the whole path for the resolver
+        // to walk package-prefix first.
+        calleeName = `${getNodeText(receiver, source)}.${name}`;
       } else {
         // A longer chain (`a.b.m()`, `obj.m().n()`) or a package-qualified
         // path — drop the receiver and keep the member name, which
