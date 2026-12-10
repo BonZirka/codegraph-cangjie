@@ -335,6 +335,71 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a class conforming to an interface links its method to the interface method', async () => {
+    writeProject({
+      'src/A.cj': [
+        'package a',
+        '',
+        'public interface Animal {',
+        '    func speak(): Unit',
+        '}',
+        '',
+        'public class Dog <: Animal {',
+        '    public func speak(): Unit { () }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const animal = cg.getNodesByKind('interface').find((n) => n.name === 'Animal');
+    expect(animal).toBeDefined();
+    // The interface's own method: what the interface CONTAINS (outgoing
+    // contains-edges filter correctly; incoming ones carry synthesized
+    // edges of other kinds too).
+    const animalSpeak = cg
+      .getOutgoingEdges(animal!.id, ['contains'])
+      .map((e) => cg.getNodesByKind('method').find((n) => n.id === e.target))
+      .find((n) => n?.name === 'speak');
+    const dogSpeak = cg.getNodesByKind('method').filter((n) => n.name === 'speak').find((n) => n.id !== animalSpeak?.id);
+    expect(animalSpeak).toBeDefined();
+    expect(dogSpeak).toBeDefined();
+    const edges = cg.getOutgoingEdges(animalSpeak!.id, ['calls']);
+    expect(edges.some((e) => e.target === dogSpeak!.id && e.provenance === 'heuristic')).toBe(true);
+    await cg.close();
+  });
+
+  it('an extend conformance links its member to the interface method (T a builtin)', async () => {
+    writeProject({
+      'src/A.cj': [
+        'package a',
+        '',
+        'public interface Countable {',
+        '    func count(): Int64',
+        '}',
+        '',
+        'extend Int64 <: Countable {',
+        '    public func count(): Int64 { 1 }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const countable = cg.getNodesByKind('interface').find((n) => n.name === 'Countable');
+    expect(countable).toBeDefined();
+    const ifaceCount = cg
+      .getOutgoingEdges(countable!.id, ['contains'])
+      .map((e) => cg.getNodesByKind('method').find((n) => n.id === e.target))
+      .find((n) => n?.name === 'count');
+    // The extend's member extracts as a function: the extend body is not a
+    // class scope.
+    const extendCount = cg.getNodesByKind('function').find((n) => n.name === 'count' && n.language === 'cangjie');
+    expect(ifaceCount).toBeDefined();
+    expect(extendCount).toBeDefined();
+    expect(extendCount!.decorators).toContain('extend:Int64');
+    expect(extendCount!.decorators).toContain('conforms:Countable');
+    const edges = cg.getOutgoingEdges(ifaceCount!.id, ['calls']);
+    expect(edges.some((e) => e.target === extendCount!.id && e.provenance === 'heuristic')).toBe(true);
+    await cg.close();
+  });
+
   it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
     writeProject({
       'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',

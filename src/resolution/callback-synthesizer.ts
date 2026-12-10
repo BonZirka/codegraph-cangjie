@@ -798,7 +798,7 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // is often in a `.ts` file, or the other way round.
 const IFACE_OVERRIDE_LANGS = new Set([
   'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
-  'arkts',
+  'arkts', 'cangjie',
 ]);
 /**
  * Languages whose static and instance methods override only their own kind:
@@ -1826,6 +1826,41 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
     }
   }
   }
+  // Cangjie's `extend T <: I` declares its conformance away from the type —
+  // like a Swift protocol extension — and the member's decorators carry the
+  // trail (`extend:Int64`, `conforms:Countable`). The extended type may be a
+  // builtin with no node at all, so the concrete loop above never sees it:
+  // the member pairs with the interface's same-name methods directly.
+    // The member extracts as a function (the extend body is not a class
+    // scope) — scan both kinds.
+    for (const kind of ['method', 'function'] as const) {
+    for await (const m of queries.iterateNodesByKindIn(kind, ['cangjie'])) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      const conforms = (m.decorators ?? []).filter((d) => d.startsWith('conforms:'));
+      if (conforms.length === 0) continue;
+      for (const c of conforms) {
+        const ifaceName = c.slice('conforms:'.length);
+        for (const iface of queries.getNodesByName(ifaceName)) {
+          if (iface.language !== 'cangjie' || iface.kind !== 'interface') continue;
+          for (const bm of methodsOf(iface.id)) {
+            if (bm.name !== m.name) continue;
+            const key = `${bm.id}>${m.id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            edges.push({
+              source: bm.id,
+              target: m.id,
+              kind: 'calls',
+              line: bm.startLine,
+              provenance: 'heuristic',
+              metadata: { synthesizedBy: 'interface-impl', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+            });
+          }
+        }
+      }
+    }
+    }
+
   // The wiring site of a promoted method is the struct's embedding it comes
   // through: `type blockSeriesSet struct{ blockBaseSeriesSet }`.
   for (const { cls, methods, left } of promoted) {
@@ -5417,7 +5452,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'cangjie', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },

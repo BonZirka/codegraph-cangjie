@@ -47,6 +47,11 @@ const NON_CLASS_RETURN_TYPES = new Set(['Unit', 'Nothing']);
 /** Decorator marking a `foreign func` — a declaration of a C function. */
 const CANGJIE_FOREIGN_MARKER = 'foreign';
 
+/** A type spelling's base name: the last `.`/`::` segment, generic args off. */
+function baseSpelling(text: string): string {
+  return text.split(/::|\./).pop()!.split('<')[0]!.trim();
+}
+
 /** The text of every `modifiers` child of `node` concatenated ("" when none). */
 function modifierText(node: SyntaxNode): string {
   let text = '';
@@ -357,6 +362,30 @@ export const cangjieExtractor: LanguageExtractor = {
     // The wrapper case — `decorated_declaration(macro_decorator…, decl)`.
     const parent = node.parent;
     if (parent?.type === 'decorated_declaration') collect(parent);
+    // An extend's member carries its conformance trail on decorators —
+    // `extend Int64 <: Countable { func count() }` marks the member
+    // 'extend:Int64' + 'conforms:Countable'. The interface-dispatch
+    // synthesizer pairs it with the interface's methods even when the
+    // extended type is a builtin (no node) or declared in another file,
+    // and a receiver typed by the extended type finds the member by it.
+    for (let p = node.parent; p; p = p.parent) {
+      if (p.type !== 'extend_definition') continue;
+      const extendType = p.namedChildren.find((c) => c.type === 'extend_type');
+      const typeNameNode = extendType?.namedChildren.find((c) =>
+        c.type === 'type_name' || c.type === 'scoped_identifier' || c.type === 'identifier' ||
+        c.type === 'Int64' || c.type === 'Int8' || c.type === 'Int16' || c.type === 'Int32' ||
+        c.type === 'IntNative' || c.type === 'UInt8' || c.type === 'UInt16' || c.type === 'UInt32' ||
+        c.type === 'UInt64' || c.type === 'UIntNative' || c.type === 'Float16' || c.type === 'Float32' ||
+        c.type === 'Float64' || c.type === 'Rune' || c.type === 'Bool' || c.type === 'Unit' || c.type === 'Nothing'
+      );
+      if (typeNameNode) names.push(`extend:${baseSpelling(typeNameNode.text)}`);
+      for (const sup of p.namedChildren) {
+        if (sup.type !== 'superclass') continue;
+        const supName = sup.namedChildren.find((c) => c.type === 'identifier' || c.type === 'scoped_identifier');
+        if (supName) names.push(`conforms:${baseSpelling(supName.text)}`);
+      }
+      break;
+    }
     return names.length > 0 ? names : undefined;
   },
 
