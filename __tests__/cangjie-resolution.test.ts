@@ -280,6 +280,29 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a receiver typed by a bounded type parameter reaches its bound method', async () => {
+    writeProject({
+      'src/A.cj': [
+        'package a',
+        '',
+        'interface Runnable {',
+        '    public func run(): Unit',
+        '}',
+        '',
+        'class Widget { }',
+        '',
+        'class Job<T> where T <: Runnable {',
+        '    func work(j: T): Unit { j.run() }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    // `run` has exactly one project declaration (the interface's) — the
+    // bound must lead there, the unbounded Widget must not interfere.
+    expect(callersOf(cg, 'method', 'run')).toContain('work');
+    await cg.close();
+  });
+
   it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
     writeProject({
       'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',
