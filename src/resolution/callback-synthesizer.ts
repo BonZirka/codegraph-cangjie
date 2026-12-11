@@ -3432,6 +3432,96 @@ async function cangjieFfiEdges(ctx: ResolutionContext, onYield: MaybeYield): Pro
   return edges;
 }
 
+/**
+ * Cangjie's Java interop mirrors carry their Java class on a decorator:
+ * `@Java["com.example.Greeter"] public foreign class JGreeter`. The Java
+ * extractor qualifies a class `pkg::Name`, so the decorator's dotted FQN
+ * converts to that spelling and the mirror pairs with the class it wraps —
+ * the bridge the mirror's declaration-only methods route through.
+ */
+async function cangjieJavaMirrorEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned255 = 0;
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const javaByName = new Map<string, Node[]>();
+  for (const n of (ctx.iterateNodesByKind?.('class') ?? ctx.getNodesByKind('class'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    if (n.language !== 'java') continue;
+    const arr = javaByName.get(n.qualifiedName);
+    if (arr) arr.push(n);
+    else javaByName.set(n.qualifiedName, [n]);
+  }
+  if (javaByName.size === 0) return edges;
+  for (const kind of ['class', 'interface'] as const) {
+    for (const n of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      if (n.language !== 'cangjie') continue;
+      const fqn = (n.decorators ?? []).find((d) => d.startsWith('Java:'));
+      if (!fqn) continue;
+      // The decorator spells a dotted FQN; Java qualifies `pkg::Name` —
+      // the package keeps its dots, only the class is `::`-joined.
+      const fqnBody = fqn.slice('Java:'.length);
+      const lastDot = fqnBody.lastIndexOf('.');
+      const javaQn = lastDot > 0 ? `${fqnBody.slice(0, lastDot)}::${fqnBody.slice(lastDot + 1)}` : fqnBody;
+      for (const target of javaByName.get(javaQn) ?? []) {
+        const key = `${n.id}>${target.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({
+          source: n.id,
+          target: target.id,
+          kind: 'calls',
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'cangjie-java', via: fqn.slice('Java:'.length) },
+        });
+      }
+    }
+  }
+  return edges;
+}
+
+/**
+ * Cangjie's ObjC interop: `@ObjCImpl class A` implements an ObjC class the
+ * compiler bridges to — the `@interface A` an .h/.m file declares (the
+ * interop tests keep them side by side, the generated objc-gen mirror above
+ * all). The ObjC extractor reads an @interface as a class-kind node, so the
+ * pair is a same-name, cross-language match.
+ */
+async function cangjieObjcImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned255 = 0;
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const objcByName = new Map<string, Node[]>();
+  for (const kind of ['class', 'interface'] as const) {
+    for (const n of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      if (n.language !== 'objc') continue;
+      const arr = objcByName.get(n.name);
+      if (arr) arr.push(n);
+      else objcByName.set(n.name, [n]);
+    }
+  }
+  if (objcByName.size === 0) return edges;
+  for (const n of (ctx.iterateNodesByKind?.('class') ?? ctx.getNodesByKind('class'))) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    if (n.language !== 'cangjie') continue;
+    if (!(n.decorators ?? []).some((d) => d.startsWith('ObjC'))) continue;
+    for (const target of objcByName.get(n.name) ?? []) {
+      const key = `${n.id}>${target.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: n.id,
+        target: target.id,
+        kind: 'calls',
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'cangjie-objc', via: n.name },
+      });
+    }
+  }
+  return edges;
+}
+
 async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
@@ -5475,6 +5565,8 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   },
   { name: 'ginEdges', gate: (has) => has('go'), run: (q, c, y) => ginMiddlewareChainEdges(q, c, y) },
   { name: 'cangjieFfiEdges', gate: (has) => has('cangjie') && (has('c') || has('cpp')), run: (_q, c, y) => cangjieFfiEdges(c, y) },
+  { name: 'cangjieJavaMirrorEdges', gate: (has) => has('cangjie') && has('java'), run: (_q, c, y) => cangjieJavaMirrorEdges(c, y) },
+  { name: 'cangjieObjcImplEdges', gate: (has) => has('cangjie') && has('objc'), run: (_q, c, y) => cangjieObjcImplEdges(c, y) },
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },

@@ -354,14 +354,44 @@ export const cangjieExtractor: LanguageExtractor = {
         const child = n.namedChild(i);
         if (child?.type !== 'macro_decorator') continue;
         const macroName = child.namedChildren.find((c) => c.type === 'macro_name');
-        if (macroName) names.push(macroName.text);
+        if (!macroName) continue;
+        // A decorator with a string argument names its interop target —
+        // `@Java["java.lang.String"]` pairs the mirror with that class.
+        // Surface the pair key (`Java:java.lang.String`); an argument-less
+        // decorator keeps its bare name.
+        const literal = child.namedChildren.find((c) => c.type === 'macro_attribute_body')
+          ?.namedChildren.find((c) => c.type === 'postfix_expression')
+          ?.namedChildren.find((c) => c.type === 'string_literal');
+        if (literal) {
+          const arg = literal.text.replace(/^"|"$/g, '');
+          names.push(`${macroName.text}:${arg}`);
+        } else {
+          names.push(macroName.text);
+        }
       }
     };
     // Direct inline decorators (if any).
     collect(node);
     // The wrapper case — `decorated_declaration(macro_decorator…, decl)`.
-    const parent = node.parent;
-    if (parent?.type === 'decorated_declaration') collect(parent);
+    // A foreign_declaration may sit between the declaration and its @Macro
+    // wrapper (`@Java[...] public foreign class JString`).
+    let wrapper = node.parent;
+    // `foreign func f()` / `foreign class C` / the `foreign { … }` block —
+    // a declaration of a C-side or interop function with no cangjie body.
+    // The block form's members hang off the declaration's body, so the walk
+    // hops through it.
+    for (
+      let p = node.parent;
+      p && (p.type === 'foreign_declaration' || p.type === 'declaration_body');
+      p = p.parent
+    ) {
+      if (p.type === 'foreign_declaration') {
+        names.push(CANGJIE_FOREIGN_MARKER);
+        break;
+      }
+    }
+    if (wrapper?.type === 'foreign_declaration') wrapper = wrapper.parent;
+    if (wrapper?.type === 'decorated_declaration') collect(wrapper);
     // An extend's member carries its conformance trail on decorators —
     // `extend Int64 <: Countable { func count() }` marks the member
     // 'extend:Int64' + 'conforms:Countable'. The interface-dispatch
@@ -414,12 +444,17 @@ export const cangjieExtractor: LanguageExtractor = {
       const decls = body
         ? body.namedChildren.filter((c) => c.type === 'function_definition')
         : node.namedChildren.filter((c) => c.type === 'function_definition');
+      // The func forms extract here (marked foreign). A class/interface/
+      // variable inside (`public foreign class JString`) falls through to
+      // the generic walk, which extracts it via the type lists — its
+      // 'foreign' marker comes from extractModifiers.
+      if (decls.length === 0) return false;
       for (const fn of decls) {
         const nameNode = fn.childForFieldName('name');
         if (!nameNode) continue;
-        ctx.createNode('function', getNodeText(nameNode, ctx.source), fn, {
-          decorators: [CANGJIE_FOREIGN_MARKER],
-        });
+        // No explicit marker: extractModifiers derives 'foreign' from the
+        // declaration's parent for every form.
+        ctx.createNode('function', getNodeText(nameNode, ctx.source), fn);
       }
       return true;
     }

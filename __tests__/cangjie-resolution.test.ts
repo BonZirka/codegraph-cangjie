@@ -400,6 +400,71 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a Java interop mirror extracts with its FQN pair key, foreign marker and members', async () => {
+    writeProject({
+      'src/J.cj': [
+        'package a',
+        '',
+        '@Java["java.lang.String"]',
+        'public foreign class JString <: JObject {',
+        '    public init()',
+        '    public func length(): Int32',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const cls = cg.getNodesByKind('class').find((n) => n.name === 'JString');
+    expect(cls).toBeDefined();
+    expect(cls!.decorators).toContain('Java:java.lang.String');
+    expect(cls!.decorators).toContain('foreign');
+    expect(cg.getNodesByKind('method').some((n) => n.name === 'length')).toBe(true);
+    await cg.close();
+  });
+
+  it('a Java mirror pairs with the Java class its decorator names', async () => {
+    writeProject({
+      'src/J.cj': [
+        'package a',
+        '',
+        '@Java["com.example.Greeter"]',
+        'public foreign class JGreeter <: JObject {',
+        '    public func greet(): Unit',
+        '}',
+      ].join('\n'),
+      'src/com/example/Greeter.java': 'package com.example;\n\npublic class Greeter {\n    public void greet() {}\n}\n',
+    });
+    const cg = await indexOfProject();
+    const mirror = cg.getNodesByKind('class').find((n) => n.name === 'JGreeter');
+    const greeter = cg.getNodesByKind('class').find((n) => n.name === 'Greeter' && n.language === 'java');
+    expect(mirror).toBeDefined();
+    expect(greeter).toBeDefined();
+    expect(cg.getOutgoingEdges(mirror!.id, ['calls']).some((e) => e.target === greeter!.id)).toBe(true);
+    await cg.close();
+  });
+
+  it('an @ObjCImpl class pairs with the ObjC interface it implements', async () => {
+    writeProject({
+      'src/cjworld/A.cj': [
+        'package cjworld',
+        '',
+        'import objc.lang.*',
+        '',
+        '@ObjCImpl',
+        'public class A {',
+        '    public init() { }',
+        '}',
+      ].join('\n'),
+      'src/A.h': '#import <Foundation/Foundation.h>\n\n@interface A : NSObject\n- (id)init;\n@end\n',
+    });
+    const cg = await indexOfProject();
+    const impl = cg.getNodesByKind('class').find((n) => n.name === 'A' && n.language === 'cangjie');
+    const objc = cg.getNodesByKind('class').find((n) => n.name === 'A' && n.language === 'objc');
+    expect(impl).toBeDefined();
+    expect(objc).toBeDefined();
+    expect(cg.getOutgoingEdges(impl!.id, ['calls']).some((e) => e.target === objc!.id)).toBe(true);
+    await cg.close();
+  });
+
   it('an import tolerates a trailing semicolon (the grammar allows the separator)', async () => {
     writeProject({
       'src/p/q/Mod.cj': 'package p.q\n\npublic func foo(): Int64 { 1 }\n',
