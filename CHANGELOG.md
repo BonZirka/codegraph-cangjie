@@ -65,6 +65,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 - Cangjie (仓颉) is now a supported language: `.cj` files are indexed with classes, structs, interfaces, enums, constructors, macro decorators and package-model imports, and calls resolve across files the way the language server does.
+- Cangjie's interop bridges are in the graph: `foreign func` and `foreign var` declarations link to their C/C++ definitions, `@Java["..."]` mirrors link to the Java classes they wrap, `@ObjCImpl` classes link to the ObjC interfaces they implement, and a Java class implementing an exported Cangjie interface links to it — with method-level dispatch across each bridge.
 ### Fixes
 
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
