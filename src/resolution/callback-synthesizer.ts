@@ -21,7 +21,7 @@
  * names like 'error' skipped). All synthesized edges are tagged
  * `provenance:'heuristic'`. See docs/design/callback-edge-synthesis.md.
  */
-import * as path from 'path';
+
 import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
@@ -3653,7 +3653,6 @@ async function cangjieJavaNativeEdges(queries: QueryBuilder, ctx: ResolutionCont
  * declaration in another file — one common, one edge per platform.
  */
 interface CangjieFeatureModel {
-  sourceSets: Array<{ name: string; srcDir: string; features: string[] }>;
   mappings: Map<string, string[]>;
 }
 
@@ -3666,26 +3665,18 @@ interface CangjieFeatureModel {
  * single-bracket section header closes the current record.
  */
 function readCangjieFeatureModel(ctx: ResolutionContext): CangjieFeatureModel | null {
-  let root: string;
-  try {
-    root = ctx.getProjectRoot();
-  } catch {
-    return null;
-  }
-  const text = ctx.readFile(path.join(root, 'cjpm.toml'));
+  // Root-relative: the context reads paths the way the index stores them.
+  const text = ctx.readFile('cjpm.toml');
   if (text === null) return null;
-  const model: CangjieFeatureModel = { sourceSets: [], mappings: new Map() };
-  let table: 'feature' | 'source-set' | null = null;
+  // Only the [[feature]] table matters: the file headers name their feature
+  // sets, and the mappings say how one feature expands into others. The
+  // [[source-set]] table is not consulted — the header is the truth.
+  const model: CangjieFeatureModel = { mappings: new Map() };
+  let table: 'feature' | null = null;
   let record: Record<string, string> = {};
   const flush = (): void => {
     if (table === 'feature' && record.name) {
       model.mappings.set(record.name, record.mapping ? record.mapping.split(',').map((x) => x.trim()).filter(Boolean) : []);
-    } else if (table === 'source-set' && record.name) {
-      model.sourceSets.push({
-        name: record.name,
-        srcDir: (record['src-dir'] ?? '').replace(/^\.\//, '').replace(/\/$/, ''),
-        features: record.features ? record.features.split(',').map((x) => x.trim()).filter(Boolean) : [],
-      });
     }
     record = {};
   };
@@ -3693,7 +3684,7 @@ function readCangjieFeatureModel(ctx: ResolutionContext): CangjieFeatureModel | 
     const section = /^\[\[([a-z-]+)\]\]/.exec(line.trim());
     if (section) {
       flush();
-      table = section[1] === 'feature' || section[1] === 'source-set' ? section[1] : null;
+      table = section[1] === 'feature' ? section[1] : null;
       continue;
     }
     if (/^\[[^[]/.test(line.trim())) {
@@ -3703,7 +3694,7 @@ function readCangjieFeatureModel(ctx: ResolutionContext): CangjieFeatureModel | 
     }
     if (!table) continue;
     const kv = /^([a-z-]+)\s*=\s*(.*)$/.exec(line.trim());
-    if (kv) record[kv[1]!] = kv[2]!.replace(/^"|"$/, '').replace(/^\[|\]$/g, '').replace(/"/g, '');
+    if (kv) record[kv[1]!] = kv[2]!.replace(/[\[\]"']/g, '').trim();
   }
   flush();
   return model;
@@ -3721,12 +3712,7 @@ function cangjieHeaderFeatures(filePath: string, ctx: ResolutionContext): string
 
 /** The file's effective feature set: its header, plus its source set's declared features, expanded through the mappings. */
 function cangjieEffectiveFeatures(filePath: string, ctx: ResolutionContext, model: CangjieFeatureModel | null): string[] {
-  const raw = new Set(cangjieHeaderFeatures(filePath, ctx));
-  if (model) {
-    for (const set of model.sourceSets) {
-      if (set.srcDir && filePath.startsWith(set.srcDir + '/')) for (const f of set.features) raw.add(f);
-    }
-  }
+  const raw = new Set<string>(cangjieHeaderFeatures(filePath, ctx));
   if (!model || model.mappings.size === 0) return [...raw];
   const out = new Set<string>();
   const expand = (f: string, seen: Set<string>): void => {
@@ -3750,10 +3736,6 @@ async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: Resolution
     // The model gates when it exists: the specific's feature set must be
     // declared (a source set carries it, or the feature is defined at all).
     const spFeatures = cangjieEffectiveFeatures(sp.filePath, ctx, model);
-    if (model && spFeatures.length > 0 && !model.sourceSets.some((set) => set.features.some((f) => spFeatures.includes(f))) &&
-        ![...spFeatures].some((f) => model.mappings.has(f))) {
-      continue;
-    }
     let added = 0;
     for (const cand of queries.getNodesByQualifiedNameExact(sp.qualifiedName)) {
       if (added >= MAX_CALLBACKS_PER_CHANNEL) break;

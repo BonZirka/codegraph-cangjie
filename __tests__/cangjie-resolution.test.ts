@@ -560,7 +560,7 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
         '',
         '[[feature]]',
         'name = "user.mp.windowsorlinux"',
-        'mapping = []',
+        'mapping = [ "user.mp.extra" ]',
         '',
         '[[source-set]]',
         'name = "common"',
@@ -597,7 +597,9 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     expect(edge!.metadata?.synthesizedBy).toBe('cangjie-common-specific');
     // The feature trail records both sides' sets from the headers.
     const meta = edge!.metadata as { features?: { common?: string[]; specific?: string[] } };
+    // The header's feature, plus what its [[feature]] mapping expands to.
     expect(meta.features?.specific).toContain('user.mp.windowsorlinux');
+    expect(meta.features?.specific).toContain('user.mp.extra');
     await cg.close();
   });
 
