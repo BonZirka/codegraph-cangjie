@@ -21,6 +21,7 @@
  * names like 'error' skipped). All synthesized edges are tagged
  * `provenance:'heuristic'`. See docs/design/callback-edge-synthesis.md.
  */
+import * as path from 'path';
 import type { Edge, Language, Node, NodeKind } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
@@ -3643,6 +3644,147 @@ async function cangjieJavaNativeEdges(queries: QueryBuilder, ctx: ResolutionCont
   return edges;
 }
 
+/**
+ * The multiplatform model's common/specific pairing — cangjie's expect/
+ * actual: `common func foo()` declares the platform-independent form, and
+ * every target's source set carries `specific func foo()`, its
+ * implementation for that platform. The modifiers surface as decorators;
+ * each specific pairs with the same-FQN, kind-compatible, non-specific
+ * declaration in another file — one common, one edge per platform.
+ */
+interface CangjieFeatureModel {
+  sourceSets: Array<{ name: string; srcDir: string; features: string[] }>;
+  mappings: Map<string, string[]>;
+}
+
+/**
+ * The `[[source-set]]` and `[[feature]]` tables of the project's cjpm.toml —
+ * which directories carry which feature sets, and how one feature expands
+ * into others. Absent (null) when there is no cjpm.toml: the bare
+ * common/specific modifiers then pair on their own, per the language docs.
+ * Hand-rolled: the two table arrays are flat `key = value` records, and a
+ * single-bracket section header closes the current record.
+ */
+function readCangjieFeatureModel(ctx: ResolutionContext): CangjieFeatureModel | null {
+  let root: string;
+  try {
+    root = ctx.getProjectRoot();
+  } catch {
+    return null;
+  }
+  const text = ctx.readFile(path.join(root, 'cjpm.toml'));
+  if (text === null) return null;
+  const model: CangjieFeatureModel = { sourceSets: [], mappings: new Map() };
+  let table: 'feature' | 'source-set' | null = null;
+  let record: Record<string, string> = {};
+  const flush = (): void => {
+    if (table === 'feature' && record.name) {
+      model.mappings.set(record.name, record.mapping ? record.mapping.split(',').map((x) => x.trim()).filter(Boolean) : []);
+    } else if (table === 'source-set' && record.name) {
+      model.sourceSets.push({
+        name: record.name,
+        srcDir: (record['src-dir'] ?? '').replace(/^\.\//, '').replace(/\/$/, ''),
+        features: record.features ? record.features.split(',').map((x) => x.trim()).filter(Boolean) : [],
+      });
+    }
+    record = {};
+  };
+  for (const line of text.split(/\r?\n/)) {
+    const section = /^\[\[([a-z-]+)\]\]/.exec(line.trim());
+    if (section) {
+      flush();
+      table = section[1] === 'feature' || section[1] === 'source-set' ? section[1] : null;
+      continue;
+    }
+    if (/^\[[^[]/.test(line.trim())) {
+      flush();
+      table = null;
+      continue;
+    }
+    if (!table) continue;
+    const kv = /^([a-z-]+)\s*=\s*(.*)$/.exec(line.trim());
+    if (kv) record[kv[1]!] = kv[2]!.replace(/^"|"$/, '').replace(/^\[|\]$/g, '').replace(/"/g, '');
+  }
+  flush();
+  return model;
+}
+
+/** A file's feature header — `features { a.b, c }` near the top, before the package. */
+function cangjieHeaderFeatures(filePath: string, ctx: ResolutionContext): string[] {
+  const lines = ctx.getFileLines?.(filePath) ?? ctx.readFile(filePath)?.split(/\r?\n/) ?? [];
+  for (const line of lines.slice(0, 20)) {
+    const m = /^\s*features\s*\{([^}]*)\}/.exec(line);
+    if (m) return m[1]!.split(',').map((x) => x.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+/** The file's effective feature set: its header, plus its source set's declared features, expanded through the mappings. */
+function cangjieEffectiveFeatures(filePath: string, ctx: ResolutionContext, model: CangjieFeatureModel | null): string[] {
+  const raw = new Set(cangjieHeaderFeatures(filePath, ctx));
+  if (model) {
+    for (const set of model.sourceSets) {
+      if (set.srcDir && filePath.startsWith(set.srcDir + '/')) for (const f of set.features) raw.add(f);
+    }
+  }
+  if (!model || model.mappings.size === 0) return [...raw];
+  const out = new Set<string>();
+  const expand = (f: string, seen: Set<string>): void => {
+    if (seen.has(f)) return;
+    seen.add(f);
+    out.add(f);
+    for (const m of model.mappings.get(f) ?? []) expand(m, seen);
+  };
+  for (const f of raw) expand(f, new Set());
+  return [...out];
+}
+
+async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned255 = 0;
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const model = readCangjieFeatureModel(ctx);
+  for (const sp of queries.iterateNodesByLanguageWithDecorator('cangjie', 'specific')) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    if (!sp.decorators?.includes('specific')) continue;
+    // The model gates when it exists: the specific's feature set must be
+    // declared (a source set carries it, or the feature is defined at all).
+    const spFeatures = cangjieEffectiveFeatures(sp.filePath, ctx, model);
+    if (model && spFeatures.length > 0 && !model.sourceSets.some((set) => set.features.some((f) => spFeatures.includes(f))) &&
+        ![...spFeatures].some((f) => model.mappings.has(f))) {
+      continue;
+    }
+    let added = 0;
+    for (const cand of queries.getNodesByQualifiedNameExact(sp.qualifiedName)) {
+      if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+      // The common side: same FQN, same kind, a different file, and not
+      // itself a specific (a sibling platform's impl, not the declaration).
+      if (cand.language !== 'cangjie' || cand.id === sp.id) continue;
+      if (cand.kind !== sp.kind || cand.filePath === sp.filePath) continue;
+      if (cand.decorators?.includes('specific')) continue;
+      const commonFeatures = cangjieEffectiveFeatures(cand.filePath, ctx, model);
+      const key = `${cand.id}>${sp.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: cand.id,
+        target: sp.id,
+        kind: 'calls',
+        line: cand.startLine,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'cangjie-common-specific',
+          via: sp.name,
+          registeredAt: `${sp.filePath}:${sp.startLine}`,
+          features: { common: commonFeatures, specific: spFeatures },
+        },
+      });
+      added++;
+    }
+  }
+  return edges;
+}
+
 async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
@@ -5689,6 +5831,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cangjieJavaMirrorEdges', gate: (has) => has('cangjie') && has('java'), run: (_q, c, y) => cangjieJavaMirrorEdges(c, y) },
   { name: 'cangjieObjcImplEdges', gate: (has) => has('cangjie') && has('objc'), run: (_q, c, y) => cangjieObjcImplEdges(c, y) },
   { name: 'cangjieJavaNativeEdges', gate: (has) => has('cangjie') && has('java'), run: (q, c, y) => cangjieJavaNativeEdges(q, c, y) },
+  { name: 'cangjieCommonSpecificEdges', gate: (has) => has('cangjie'), run: (q, c, y) => cangjieCommonSpecificEdges(q, c, y) },
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },

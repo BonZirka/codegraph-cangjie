@@ -392,6 +392,14 @@ export const cangjieExtractor: LanguageExtractor = {
     }
     if (wrapper?.type === 'foreign_declaration') wrapper = wrapper.parent;
     if (wrapper?.type === 'decorated_declaration') collect(wrapper);
+    // The multiplatform modifiers: `common` marks the platform-independent
+    // declaration, `specific` its per-target implementations — the same
+    // expect/actual model Kotlin's decorators drive. They ride the
+    // modifiers node, so they are read off its text.
+    const mods = node.namedChildren.find((c) => c.type === 'modifiers');
+    const modsText = mods ? ' ' + mods.text + ' ' : '';
+    if (/\scommon\s/.test(modsText)) names.push('common');
+    if (/\sspecific\s/.test(modsText)) names.push('specific');
     // An extend's member carries its conformance trail on decorators —
     // `extend Int64 <: Countable { func count() }` marks the member
     // 'extend:Int64' + 'conforms:Countable'. The interface-dispatch

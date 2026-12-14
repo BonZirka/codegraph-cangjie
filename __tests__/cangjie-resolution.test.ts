@@ -512,6 +512,117 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a common declaration pairs with every platform-specific implementation', async () => {
+    writeProject({
+      'src/common/Foo.cj': [
+        'package cmp',
+        '',
+        'public common func foo(): Unit {',
+        '    println("I am common")',
+        '}',
+        '',
+        'public common func bar(): Unit { println("common bar") }',
+      ].join('\n'),
+      'src/linux/Foo.cj': [
+        'package cmp',
+        '',
+        'public specific func foo(): Unit {',
+        '    println("I am linux")',
+        '}',
+      ].join('\n'),
+      'src/windows/Foo.cj': [
+        'package cmp',
+        '',
+        'public specific func foo(): Unit {',
+        '    println("I am windows")',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const commonFoo = cg.getNodesByKind('function').find((n) => n.name === 'foo' && (n.decorators ?? []).includes('common'));
+    expect(commonFoo).toBeDefined();
+    const specifics = cg.getNodesByKind('function').filter((n) => n.name === 'foo' && (n.decorators ?? []).includes('specific'));
+    expect(specifics.length).toBe(2);
+    // One common, every platform-specific implementation linked.
+    const targets = cg.getOutgoingEdges(commonFoo!.id, ['calls']).map((e) => e.target);
+    for (const sp of specifics) expect(targets).toContain(sp.id);
+    // bar has no specific — no edge, and no edge to the wrong name.
+    const bar = cg.getNodesByKind('function').find((n) => n.name === 'bar' && (n.decorators ?? []).includes('common'));
+    expect(cg.getOutgoingEdges(bar!.id, ['calls']).some((e) => e.provenance === 'heuristic')).toBe(false);
+    await cg.close();
+  });
+
+  it('a source-set model pairs common and specific through feature headers and cjpm.toml', async () => {
+    writeProject({
+      'cjpm.toml': [
+        '[package]',
+        'name = "mp"',
+        '',
+        '[[feature]]',
+        'name = "user.mp.windowsorlinux"',
+        'mapping = []',
+        '',
+        '[[source-set]]',
+        'name = "common"',
+        'src-dir = "./src/common"',
+        'features = []',
+        '',
+        '[[source-set]]',
+        'name = "windowsorlinux"',
+        'src-dir = "./src/windows"',
+        'features = [ "user.mp.windowsorlinux" ]',
+      ].join('\n'),
+      'src/common/Foo.cj': [
+        'features {}',
+        'package mp',
+        '',
+        'public common func f(a!: Int64): Int64',
+      ].join('\n'),
+      'src/windows/Foo.cj': [
+        'features { user.mp.windowsorlinux }',
+        'package mp',
+        '',
+        'public specific func f(a!: Int64): Int64 {',
+        '    a',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const commonF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('common'));
+    const specificF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('specific'));
+    expect(commonF).toBeDefined();
+    expect(specificF).toBeDefined();
+    const edge = cg.getOutgoingEdges(commonF!.id, ['calls']).find((e) => e.target === specificF!.id);
+    expect(edge).toBeDefined();
+    expect(edge!.metadata?.synthesizedBy).toBe('cangjie-common-specific');
+    // The feature trail records both sides' sets from the headers.
+    const meta = edge!.metadata as { features?: { common?: string[]; specific?: string[] } };
+    expect(meta.features?.specific).toContain('user.mp.windowsorlinux');
+    await cg.close();
+  });
+
+  it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
+    writeProject({
+      'src/Common.cj': [
+        'package cmp',
+        '',
+        'public common func foo(): Unit { println("common") }',
+      ].join('\n'),
+      'src/Plat.cj': [
+        'package cmp',
+        '',
+        'public specific func foo(): Unit { println("plat") }',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const commonFoo = cg.getNodesByKind('function').find((n) => n.name === 'foo' && (n.decorators ?? []).includes('common'));
+    const specificFoo = cg.getNodesByKind('function').find((n) => n.name === 'foo' && (n.decorators ?? []).includes('specific'));
+    expect(commonFoo).toBeDefined();
+    expect(specificFoo).toBeDefined();
+    expect(cg.getOutgoingEdges(commonFoo!.id, ['calls']).some((e) => e.target === specificFoo!.id)).toBe(true);
+    await cg.close();
+  });
+
   it('an @ObjCImpl class pairs with the ObjC interface it implements', async () => {
     writeProject({
       'src/cjworld/A.cj': [
