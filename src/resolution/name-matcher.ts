@@ -26374,7 +26374,7 @@ function inheritedMethodByClass(classes: Node[], name: string, context: Resoluti
 }
 
 /** The simple names a Java / C# / Kotlin class declaration's head extends or implements. */
-function classHeadSupertypes(cls: Node, context: ResolutionContext): string[] {
+export function classHeadSupertypes(cls: Node, context: ResolutionContext): string[] {
   const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/) ?? [];
   let depth = 0;
   let head = '';

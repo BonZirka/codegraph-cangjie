@@ -47,7 +47,7 @@ import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
 import { eventEmitterEdges } from './event-emitter-synthesizer';
 import { resolveImportPath } from './import-resolver';
-import { cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
+import { classHeadSupertypes, cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
 import { overrideFilter } from './override-parameters';
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
@@ -3557,6 +3557,92 @@ async function cangjieObjcImplEdges(ctx: ResolutionContext, onYield: MaybeYield)
   return edges;
 }
 
+/**
+ * The native direction of the Java interop: a cangjie interface or class is
+ * EXPORTED to Java — the compiler generates the Java mirror — and the Java
+ * side implements or extends it (`import UNNAMED.CangjieInterface;
+ * class JavaClass implements CangjieInterface`). The cangjie original
+ * carries no decorator, so the keys are the supertype spelling in the Java
+ * class's head and the import that names the cangjie package: a candidate
+ * must sit in that package's namespace, or be the only cangjie declaration
+ * of the name (unique-or-drop). The 'implements' edge then feeds
+ * interface-impl dispatch: the interface's methods link to the Java
+ * implementation's like any other conformer's.
+ */
+async function cangjieJavaNativeEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned255 = 0;
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const cangjieByName = new Map<string, Node[]>();
+  for (const kind of ['interface', 'class', 'enum'] as const) {
+    for await (const n of queries.iterateNodesByKindIn(kind, ['cangjie'])) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      const arr = cangjieByName.get(n.name);
+      if (arr) arr.push(n);
+      else cangjieByName.set(n.name, [n]);
+    }
+  }
+  if (cangjieByName.size === 0) return edges;
+  for await (const cls of queries.iterateNodesByKindIn('class', ['java'])) {
+    if ((++scanned255 & 63) === 0) await onYield();
+    for (const sup of classHeadSupertypes(cls, ctx)) {
+      const candidates = cangjieByName.get(sup);
+      if (!candidates || candidates.length === 0) continue;
+      let picked: Node | null = null;
+      const imports = ctx.getImportMappings?.(cls.filePath, 'java') ?? [];
+      const byImport = imports.find((m) => m.localName === sup || m.source.split('.').pop() === sup);
+      if (byImport) {
+        const pkg = byImport.source.split('.').slice(0, -1).join('.');
+        picked =
+          candidates.find((c) => {
+            const ns = ctx.getNodesInFile(c.filePath).find((n) => n.kind === 'namespace' && n.language === 'cangjie');
+            return ns?.name === pkg;
+          }) ?? null;
+      }
+      if (!picked && candidates.length === 1) picked = candidates[0]!;
+      if (!picked) continue;
+      const key = `${cls.id}>${picked.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        source: cls.id,
+        target: picked.id,
+        kind: 'implements',
+        provenance: 'heuristic',
+        metadata: { synthesizedBy: 'cangjie-java-native', via: sup },
+      });
+      // The method-level dispatch links, minted here: the passes are
+      // independent (none sees another's edges until the merge), so the
+      // fresh implements edge is invisible to ifaceEdges — this pass owns
+      // the whole chain it creates.
+      const implMethods = queries
+        .getOutgoingEdges(cls.id, ['contains'])
+        .map((e) => queries.getNodeById(e.target))
+        .filter((n): n is Node => !!n && (n.kind === 'method' || n.kind === 'function'));
+      const cangjieMethods = queries
+        .getOutgoingEdges(picked.id, ['contains'])
+        .map((e) => queries.getNodeById(e.target))
+        .filter((n): n is Node => !!n && (n.kind === 'method' || n.kind === 'function'));
+      for (const cm of cangjieMethods) {
+        for (const jm of implMethods) {
+          if (cm.name !== jm.name) continue;
+          const mkey = `${cm.id}>${jm.id}`;
+          if (seen.has(mkey)) continue;
+          seen.add(mkey);
+          edges.push({
+            source: cm.id,
+            target: jm.id,
+            kind: 'calls',
+            provenance: 'heuristic',
+            metadata: { synthesizedBy: 'cangjie-java-native', via: cm.name, registeredAt: `${jm.filePath}:${jm.startLine}` },
+          });
+        }
+      }
+    }
+  }
+  return edges;
+}
+
 async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
@@ -5602,6 +5688,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cangjieFfiEdges', gate: (has) => has('cangjie') && (has('c') || has('cpp')), run: (_q, c, y) => cangjieFfiEdges(c, y) },
   { name: 'cangjieJavaMirrorEdges', gate: (has) => has('cangjie') && has('java'), run: (_q, c, y) => cangjieJavaMirrorEdges(c, y) },
   { name: 'cangjieObjcImplEdges', gate: (has) => has('cangjie') && has('objc'), run: (_q, c, y) => cangjieObjcImplEdges(c, y) },
+  { name: 'cangjieJavaNativeEdges', gate: (has) => has('cangjie') && has('java'), run: (q, c, y) => cangjieJavaNativeEdges(q, c, y) },
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },

@@ -478,6 +478,40 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a Java class implementing an exported cangjie interface pairs with the original', async () => {
+    writeProject({
+      'src/CangjieInterface.cj': [
+        'package UNNAMED',
+        '',
+        'public interface CangjieInterface {',
+        '    public func foo(): Float32 { 1.0 }',
+        '}',
+      ].join('\n'),
+      'src/com/hello/JavaClass.java': [
+        'package com.hello;',
+        '',
+        'import UNNAMED.CangjieInterface;',
+        '',
+        'public class JavaClass implements CangjieInterface {',
+        '    public float foo(char[] p0, byte[] p1) { return 1.0F; }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const jClass = cg.getNodesByKind('class').find((n) => n.name === 'JavaClass' && n.language === 'java');
+    const cIface = cg.getNodesByKind('interface').find((n) => n.name === 'CangjieInterface' && n.language === 'cangjie');
+    expect(jClass).toBeDefined();
+    expect(cIface).toBeDefined();
+    expect(cg.getOutgoingEdges(jClass!.id, ['implements']).some((e) => e.target === cIface!.id)).toBe(true);
+    // The dispatch links too: the interface's foo → the Java implementation's.
+    const jFoo = cg.getNodesByKind('method').find((n) => n.name === 'foo' && n.language === 'java');
+    const cFoo = cg.getNodesByKind('method').find((n) => n.name === 'foo' && n.language === 'cangjie');
+    expect(jFoo).toBeDefined();
+    expect(cFoo).toBeDefined();
+    expect(cg.getOutgoingEdges(cFoo!.id, ['calls']).some((e) => e.target === jFoo!.id && e.provenance === 'heuristic')).toBe(true);
+    await cg.close();
+  });
+
   it('an @ObjCImpl class pairs with the ObjC interface it implements', async () => {
     writeProject({
       'src/cjworld/A.cj': [
