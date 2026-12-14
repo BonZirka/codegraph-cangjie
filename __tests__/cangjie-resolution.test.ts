@@ -442,6 +442,42 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a foreign interface mirror pairs with the Java interface, and a foreign var with a C global', async () => {
+    writeProject({
+      'src/M.cj': [
+        'package a',
+        '',
+        '@Java["p.Iface"]',
+        'public foreign interface Iface {}',
+        '',
+        '@Java["p.IfaceImpl"]',
+        'public foreign class IfaceImpl {}',
+        '',
+        'foreign var c_counter: Int32',
+        'foreign let c_flag: CPointer<UInt8>',
+      ].join('\n'),
+      'src/p/Types.java': 'package p;\n\npublic interface Iface { void m(); }\n\npublic class IfaceImpl implements Iface { public void m() {} }\n',
+      'src/globals.c': 'int c_counter = 0;\nunsigned char* c_flag = 0;\n',
+    });
+    const cg = await indexOfProject();
+    const mirrorIface = cg.getNodesByKind('interface').find((n) => n.name === 'Iface' && n.language === 'cangjie');
+    const javaIface = cg.getNodesByKind('interface').find((n) => n.name === 'Iface' && n.language === 'java');
+    expect(mirrorIface).toBeDefined();
+    expect(javaIface).toBeDefined();
+    expect(cg.getOutgoingEdges(mirrorIface!.id, ['calls']).some((e) => e.target === javaIface!.id)).toBe(true);
+    const mirrorClass = cg.getNodesByKind('class').find((n) => n.name === 'IfaceImpl' && n.language === 'cangjie');
+    const javaClass = cg.getNodesByKind('class').find((n) => n.name === 'IfaceImpl' && n.language === 'java');
+    expect(cg.getOutgoingEdges(mirrorClass!.id, ['calls']).some((e) => e.target === javaClass!.id)).toBe(true);
+    // C globals pair with their foreign declarations
+    const varMirror = cg.getNodesByKind('variable').find((n) => n.name === 'c_counter' && n.language === 'cangjie');
+    const cGlobal = cg.getNodesByKind('variable').find((n) => n.name === 'c_counter' && n.language === 'c');
+    expect(varMirror).toBeDefined();
+    expect(varMirror!.decorators).toContain('foreign');
+    expect(cGlobal).toBeDefined();
+    expect(cg.getOutgoingEdges(varMirror!.id, ['calls']).some((e) => e.target === cGlobal!.id)).toBe(true);
+    await cg.close();
+  });
+
   it('an @ObjCImpl class pairs with the ObjC interface it implements', async () => {
     writeProject({
       'src/cjworld/A.cj': [

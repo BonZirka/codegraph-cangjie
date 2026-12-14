@@ -3404,6 +3404,37 @@ async function cangjieFfiEdges(ctx: ResolutionContext, onYield: MaybeYield): Pro
     if ((++scanned255 & 63) === 0) await onYield();
     if (n.language === 'cangjie' && (n.decorators ?? []).includes('foreign')) foreign.push(n);
   }
+  // Foreign VARIABLES (`foreign var stdout: CPointer<Unit>`) declare C
+  // globals; the C/C++ side holds them as variable/constant definitions.
+  // One scan per kind — the iterators are live streams, never nested.
+  for (const kind of ['variable', 'constant'] as const) {
+    const foreignVars: Node[] = [];
+    const globalsByName = new Map<string, Node[]>();
+    for (const n of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      if (n.language === 'cangjie') {
+        if ((n.decorators ?? []).includes('foreign')) foreignVars.push(n);
+      } else if (n.language === 'c' || n.language === 'cpp') {
+        const arr = globalsByName.get(n.name);
+        if (arr) arr.push(n);
+        else globalsByName.set(n.name, [n]);
+      }
+    }
+    for (const n of foreignVars) {
+      for (const target of globalsByName.get(n.name) ?? []) {
+        const key = `${n.id}>${target.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({
+          source: n.id,
+          target: target.id,
+          kind: 'calls',
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'cangjie-ffi', via: n.name },
+        });
+      }
+    }
+  }
   if (foreign.length === 0) return edges;
   const nativeByName = new Map<string, Node[]>();
   for (const n of (ctx.iterateNodesByKind?.('function') ?? ctx.getNodesByKind('function'))) {
@@ -3443,16 +3474,20 @@ async function cangjieJavaMirrorEdges(ctx: ResolutionContext, onYield: MaybeYiel
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
+  // The mirrors wrap every Java kind: `public foreign interface Serializable`
+  // pairs with a Java interface, an enum mirror with a Java enum.
   const javaByName = new Map<string, Node[]>();
-  for (const n of (ctx.iterateNodesByKind?.('class') ?? ctx.getNodesByKind('class'))) {
-    if ((++scanned255 & 63) === 0) await onYield();
-    if (n.language !== 'java') continue;
-    const arr = javaByName.get(n.qualifiedName);
-    if (arr) arr.push(n);
-    else javaByName.set(n.qualifiedName, [n]);
+  for (const kind of ['class', 'interface', 'enum'] as const) {
+    for (const n of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
+      if ((++scanned255 & 63) === 0) await onYield();
+      if (n.language !== 'java') continue;
+      const arr = javaByName.get(n.qualifiedName);
+      if (arr) arr.push(n);
+      else javaByName.set(n.qualifiedName, [n]);
+    }
   }
   if (javaByName.size === 0) return edges;
-  for (const kind of ['class', 'interface'] as const) {
+  for (const kind of ['class', 'interface', 'enum'] as const) {
     for (const n of (ctx.iterateNodesByKind?.(kind) ?? ctx.getNodesByKind(kind))) {
       if ((++scanned255 & 63) === 0) await onYield();
       if (n.language !== 'cangjie') continue;
