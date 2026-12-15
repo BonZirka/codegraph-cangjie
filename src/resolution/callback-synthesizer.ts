@@ -48,6 +48,7 @@ import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
 import { enclosingFn, makeLineAt, releaseLineAtTexts } from './synth-utils';
 import { eventEmitterEdges } from './event-emitter-synthesizer';
 import { resolveImportPath } from './import-resolver';
+import { loadCangjieWorkspaceFeatures, CangjieWorkspaceFeatures } from './cjpm-workspace';
 import { classHeadSupertypes, cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
 import { overrideFilter } from './override-parameters';
@@ -3652,52 +3653,19 @@ async function cangjieJavaNativeEdges(queries: QueryBuilder, ctx: ResolutionCont
  * each specific pairs with the same-FQN, kind-compatible, non-specific
  * declaration in another file — one common, one edge per platform.
  */
-interface CangjieFeatureModel {
-  mappings: Map<string, string[]>;
-}
-
-/**
- * The `[[source-set]]` and `[[feature]]` tables of the project's cjpm.toml —
- * which directories carry which feature sets, and how one feature expands
- * into others. Absent (null) when there is no cjpm.toml: the bare
- * common/specific modifiers then pair on their own, per the language docs.
- * Hand-rolled: the two table arrays are flat `key = value` records, and a
- * single-bracket section header closes the current record.
- */
-function readCangjieFeatureModel(ctx: ResolutionContext): CangjieFeatureModel | null {
-  // Root-relative: the context reads paths the way the index stores them.
-  const text = ctx.readFile('cjpm.toml');
-  if (text === null) return null;
-  // Only the [[feature]] table matters: the file headers name their feature
-  // sets, and the mappings say how one feature expands into others. The
-  // [[source-set]] table is not consulted — the header is the truth.
-  const model: CangjieFeatureModel = { mappings: new Map() };
-  let table: 'feature' | null = null;
-  let record: Record<string, string> = {};
-  const flush = (): void => {
-    if (table === 'feature' && record.name) {
-      model.mappings.set(record.name, record.mapping ? record.mapping.split(',').map((x) => x.trim()).filter(Boolean) : []);
-    }
-    record = {};
-  };
-  for (const line of text.split(/\r?\n/)) {
-    const section = /^\[\[([a-z-]+)\]\]/.exec(line.trim());
-    if (section) {
-      flush();
-      table = section[1] === 'feature' ? section[1] : null;
-      continue;
-    }
-    if (/^\[[^[]/.test(line.trim())) {
-      flush();
-      table = null;
-      continue;
-    }
-    if (!table) continue;
-    const kv = /^([a-z-]+)\s*=\s*(.*)$/.exec(line.trim());
-    if (kv) record[kv[1]!] = kv[2]!.replace(/[\[\]"']/g, '').trim();
+/** The cangjie feature registry: every module's [[feature]] mappings, merged. */
+function cangjieWorkspaceModel(ctx: ResolutionContext): CangjieWorkspaceFeatures | null {
+  let files: string[];
+  try {
+    files = ctx.getAllFiles();
+  } catch {
+    return null;
   }
-  flush();
-  return model;
+  try {
+    return loadCangjieWorkspaceFeatures(ctx.getProjectRoot(), files.filter((f) => f.endsWith('.cj')));
+  } catch {
+    return null;
+  }
 }
 
 /** A file's feature header — `features { a.b, c }` near the top, before the package. */
@@ -3711,7 +3679,7 @@ function cangjieHeaderFeatures(filePath: string, ctx: ResolutionContext): string
 }
 
 /** The file's effective feature set: its header, plus its source set's declared features, expanded through the mappings. */
-function cangjieEffectiveFeatures(filePath: string, ctx: ResolutionContext, model: CangjieFeatureModel | null): string[] {
+function cangjieEffectiveFeatures(filePath: string, ctx: ResolutionContext, model: CangjieWorkspaceFeatures | null): string[] {
   const raw = new Set<string>(cangjieHeaderFeatures(filePath, ctx));
   if (!model || model.mappings.size === 0) return [...raw];
   const out = new Set<string>();
@@ -3729,7 +3697,7 @@ async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: Resolution
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  const model = readCangjieFeatureModel(ctx);
+  const model = cangjieWorkspaceModel(ctx);
   for (const sp of queries.iterateNodesByLanguageWithDecorator('cangjie', 'specific')) {
     if ((++scanned255 & 63) === 0) await onYield();
     if (!sp.decorators?.includes('specific')) continue;

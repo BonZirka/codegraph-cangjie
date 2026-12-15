@@ -603,6 +603,49 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('a member module\'s features merge across a cjpm dependency, and a rootless cluster reads both modules', async () => {
+    writeProject({
+      'cjpm.toml': [
+        '[package]',
+        'name = "app"',
+        '',
+        '[dependencies]',
+        'mp = { path = "mp" }',
+      ].join('\n'),
+      'mp/cjpm.toml': [
+        '[package]',
+        'name = "mp"',
+        '',
+        '[[feature]]',
+        'name = "user.mp.windowsorlinux"',
+        'mapping = [ "user.mp.extra" ]',
+      ].join('\n'),
+      'mp/src/common/Foo.cj': [
+        'features {}',
+        'package mp',
+        '',
+        'public common func f(a!: Int64): Int64',
+      ].join('\n'),
+      'mp/src/windows/Foo.cj': [
+        'features { user.mp.windowsorlinux }',
+        'package mp',
+        '',
+        'public specific func f(a!: Int64): Int64 { a }',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const commonF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('common'));
+    const specificF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('specific'));
+    expect(commonF).toBeDefined();
+    expect(specificF).toBeDefined();
+    const edge = cg.getOutgoingEdges(commonF!.id, ['calls']).find((e) => e.target === specificF!.id);
+    expect(edge).toBeDefined();
+    const meta = edge!.metadata as { features?: { specific?: string[] } };
+    // The member module's [[feature]] mapping applied across the dependency.
+    expect(meta.features?.specific).toContain('user.mp.extra');
+    await cg.close();
+  });
+
   it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
     writeProject({
       'src/Common.cj': [
