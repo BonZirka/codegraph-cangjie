@@ -646,6 +646,92 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('the feature expansion resolves an arbitrary mapping DAG — fuzzed shapes, cycles included', async () => {
+    // Deterministic PRNG so a failure reproduces its shape exactly.
+    const mulberry32 = (a: number) => () => {
+      a |= 0; a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const closure = (roots: string[], mappings: Map<string, string[]>): string[] => {
+      const out = new Set<string>();
+      const walk = (f: string, seen: Set<string>): void => {
+        if (seen.has(f)) return;
+        seen.add(f);
+        out.add(f);
+        for (const m of mappings.get(f) ?? []) walk(m, seen);
+      };
+      for (const r of roots) walk(r, new Set());
+      return [...out].sort();
+    };
+
+    const shapes: Array<{ seed: number; cycle: boolean; modules: 1 | 2 }> = [
+      { seed: 11, cycle: false, modules: 1 },
+      { seed: 23, cycle: false, modules: 1 },
+      { seed: 47, cycle: false, modules: 2 },
+      { seed: 89, cycle: false, modules: 2 },
+      { seed: 5, cycle: true, modules: 1 },
+      { seed: 73, cycle: true, modules: 2 },
+    ];
+
+    for (const shape of shapes) {
+      const rand = mulberry32(shape.seed);
+      const featureCount = 3 + Math.floor(rand() * 6);
+      const ids = Array.from({ length: featureCount }, (_, i) => `user.f.f${i}`);
+      // Random acyclic edges (a parent always precedes its child), then an
+      // optional cycle to prove expansion terminates and deduplicates.
+      const mappings = new Map<string, string[]>();
+      for (let i = 1; i < ids.length; i++) {
+        const parent = ids[Math.floor(rand() * i)]!;
+        mappings.set(parent, [...(mappings.get(parent) ?? []), ids[i]!]);
+      }
+      if (shape.cycle) mappings.set(ids[ids.length - 1]!, [ids[0]!]);
+      // A random header on the specific: any feature, sometimes several.
+      const headerFeatures = ids.filter(() => rand() < 0.4);
+      if (headerFeatures.length === 0) headerFeatures.push(ids[0]!);
+
+      const featureTable = [...mappings.entries()]
+        .map(([name, mapping]) => `[[feature]]\nname = "${name}"\nmapping = ${JSON.stringify(mapping)}`)
+        .join('\n\n');
+      const files: Record<string, string> = {
+        'src/common/Foo.cj': [
+          headerFeatures.length === 0 ? 'features {}' : `features { ${headerFeatures.join(', ')} }`,
+          'package f',
+          '',
+          'public common func f(): Unit { () }',
+        ].join('\n'),
+        'src/plat/Foo.cj': [
+          `features { ${ids[0]!} }`,
+          'package f',
+          '',
+          'public specific func f(): Unit { () }',
+        ].join('\n'),
+      };
+      if (shape.modules === 2) {
+        // The mappings live in a MEMBER module; the root only depends on it.
+        files['cjpm.toml'] = ['[package]', 'name = "app"', '', '[dependencies]', 'f = { path = "f" }'].join('\n');
+        files['f/cjpm.toml'] = ['[package]', 'name = "f"', '', featureTable].join('\n');
+      } else {
+        files['cjpm.toml'] = ['[package]', 'name = "f"', '', featureTable].join('\n');
+      }
+      writeProject(files);
+      const cg = await indexOfProject();
+      const commonF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('common'));
+      const specificF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('specific'));
+      expect(commonF, `seed ${shape.seed}: common missing`).toBeDefined();
+      expect(specificF, `seed ${shape.seed}: specific missing`).toBeDefined();
+      const edge = cg.getOutgoingEdges(commonF!.id, ['calls']).find((e) => e.target === specificF!.id);
+      expect(edge, `seed ${shape.seed}: no pairing edge`).toBeDefined();
+      const meta = edge!.metadata as { features?: { common?: string[]; specific?: string[] } };
+      // The trail is the independent closure of what each header declares —
+      // over an arbitrary DAG, a cycle, or a two-module split, alike.
+      expect(meta.features?.specific, `seed ${shape.seed}: specific trail`).toEqual(closure([ids[0]!], mappings));
+      expect(meta.features?.common, `seed ${shape.seed}: common trail`).toEqual(closure(headerFeatures, mappings));
+      await cg.close();
+    }
+  });
+
   it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
     writeProject({
       'src/Common.cj': [

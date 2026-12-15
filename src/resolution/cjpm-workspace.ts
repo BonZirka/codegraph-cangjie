@@ -45,10 +45,15 @@ function parseCjpmToml(text: string): CjpmModule {
   const mod: CjpmModule = { name: null, depPaths: [], features: new Map() };
   let section = '';
   let subTable: string | null = null;
-  let featureRecord: { name?: string; mapping?: string[] } | null = null;
+  let featureRecord: { names?: string[]; mapping?: string[] } | null = null;
   const flushFeature = (): void => {
-    if (featureRecord?.name) {
-      mod.features.set(featureRecord.name, featureRecord.mapping ?? []);
+    // A record may declare one feature (`name`) or a group (`names`) — the
+    // mapping applies to each. The diamond fixtures write grouped pairs.
+    const rec = featureRecord as { names?: string[]; mapping?: string[] } | null;
+    if (rec) {
+      for (const id of rec.names ?? []) {
+        mod.features.set(id, rec.mapping ?? []);
+      }
     }
     featureRecord = null;
   };
@@ -83,8 +88,10 @@ function parseCjpmToml(text: string): CjpmModule {
     if (section === 'package' && key === 'name') {
       mod.name = value.replace(/^"/, '').replace(/"$/, '').trim() || null;
     } else if (section === 'dependencies') {
-      // `mp = { path = "../mp", ... }` — the inline-table form…
-      const inline = new RegExp(`^${key}\\s*=\\s*\\{[\\s\\S]*\\}$`).test(value)
+      // `mp = { path = "../mp", ... }` — the inline-table form. The value
+      // here is the table itself (the key was already split off), so the
+      // shape test looks at the braces, not at the line.
+      const inline = /^\{[\s\S]*\}$/.test(value)
         ? /path\s*=\s*"([^"]+)"/.exec(value)?.[1]
         : undefined;
       if (inline) mod.depPaths.push(inline);
@@ -94,8 +101,10 @@ function parseCjpmToml(text: string): CjpmModule {
         if (p) mod.depPaths.push(p);
       }
     } else if (section === 'feature' && featureRecord) {
-      if (key === 'name') featureRecord.name = value.replace(/^"/, '').replace(/"$/, '').trim() || undefined;
-      else if (key === 'mapping') {
+      if (key === 'name' || key === 'names') {
+        const stripped = value.replace(/[\[\]"']/g, '').trim();
+        if (stripped) featureRecord.names = stripped.split(',').map((x) => x.trim()).filter(Boolean);
+      } else if (key === 'mapping') {
         featureRecord.mapping = value
           .replace(/[[\]"']/g, '')
           .split(',')

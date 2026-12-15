@@ -3681,7 +3681,7 @@ function cangjieHeaderFeatures(filePath: string, ctx: ResolutionContext): string
 /** The file's effective feature set: its header, plus its source set's declared features, expanded through the mappings. */
 function cangjieEffectiveFeatures(filePath: string, ctx: ResolutionContext, model: CangjieWorkspaceFeatures | null): string[] {
   const raw = new Set<string>(cangjieHeaderFeatures(filePath, ctx));
-  if (!model || model.mappings.size === 0) return [...raw];
+  if (!model || model.mappings.size === 0) return [...raw].sort();
   const out = new Set<string>();
   const expand = (f: string, seen: Set<string>): void => {
     if (seen.has(f)) return;
@@ -3690,7 +3690,9 @@ function cangjieEffectiveFeatures(filePath: string, ctx: ResolutionContext, mode
     for (const m of model.mappings.get(f) ?? []) expand(m, seen);
   };
   for (const f of raw) expand(f, new Set());
-  return [...out];
+  // Sorted: the trail is a SET of features, and a stable order keeps the
+  // metadata comparable across shapes and runs.
+  return [...out].sort();
 }
 
 async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
