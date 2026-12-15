@@ -182,16 +182,27 @@ function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined
   const base = unwrapFieldlessPostfix(getChildByField(node, 'base'));
   if (!base) return undefined;
 
+  // A generic constructor `ArrayList<Int64>()`: the type arguments wrap the
+  // callee as a postfix suffix — unwrap to the bare name so the ctor call
+  // records and resolves exactly like `Foo()`.
+  let calleeBase = base;
+  if (
+    calleeBase.type === 'postfix_expression' &&
+    getChildByField(calleeBase, 'suffix')?.type === 'type_arguments'
+  ) {
+    calleeBase = unwrapFieldlessPostfix(getChildByField(calleeBase, 'base')) ?? calleeBase;
+  }
+
   let calleeName = '';
-  if (base.type === 'identifier' || base.type === 'package_identifier') {
+  if (calleeBase.type === 'identifier' || calleeBase.type === 'package_identifier') {
     // Bare call: `f(…)` — or a constructor call `Foo(…)`, which resolution
     // treats Python-style (a bare name may target the class node).
-    calleeName = getNodeText(base, source);
-  } else if (base.type === 'postfix_expression') {
+    calleeName = getNodeText(calleeBase, source);
+  } else if (calleeBase.type === 'postfix_expression') {
     // `obj.m(…)`: the receiver's suffix holds the member (`field_access`
     // for `.` — its identifier child; `scope_resolution` for `::`).
-    const member = getChildByField(base, 'suffix');
-    const receiver = unwrapFieldlessPostfix(getChildByField(base, 'base'));
+    const member = getChildByField(calleeBase, 'suffix');
+    const receiver = unwrapFieldlessPostfix(getChildByField(calleeBase, 'base'));
     const memberNameNode =
       member && (member.type === 'field_access' || member.type === 'scope_resolution')
         ? member

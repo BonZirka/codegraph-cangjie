@@ -51,6 +51,7 @@ import { resolveImportPath } from './import-resolver';
 import { loadCangjieWorkspaceFeatures, CangjieWorkspaceFeatures } from './cjpm-workspace';
 import { classHeadSupertypes, cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
+import { CANGJIE_STDLIB } from './cangjie-stdlib';
 import { overrideFilter } from './override-parameters';
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
 import { jsxCode } from './jsx-code';
@@ -3737,6 +3738,114 @@ async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: Resolution
   return edges;
 }
 
+/**
+ * The Cangjie standard library resolves through a table read from the
+ * stdlib's own sources (cangjie-stdlib.ts), the way Go's does — never by
+ * guessing. A cangjie call the project resolution left unresolved is
+ * matched against the packages the file imports (`import std.math.*`),
+ * with `std.core` always in reach because `println` and friends need no
+ * import. A bare name matching exactly one candidate package's top-level
+ * function mints that symbol; a bare name matching a package's type is a
+ * constructor call (`ArrayList<Int64>()`) and mints the type at its real
+ * kind; a name in two imported packages is skipped — honest absence beats
+ * a wrong edge. Targets are synthetic nodes under `std/…`, minted once
+ * per symbol with deterministic ids, so every caller's edge lands on one
+ * shared declaration and the name segments surface in search.
+ */
+async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  const edges: Edge[] = [];
+  const minted = new Map<string, string>();
+  const edgeSeen = new Set<string>();
+  const importsOf = new Map<string, Set<string>>();
+
+  const imports = (filePath: string): Set<string> => {
+    let set = importsOf.get(filePath);
+    if (set) return set;
+    set = new Set(['std.core']);
+    const text = ctx.readFile(filePath);
+    if (text) {
+      for (const m of text.matchAll(/^\s*import\s+(std(?:x)?(?:\.[A-Za-z_]\w*)*)/gm)) {
+        if (CANGJIE_STDLIB[m[1]!]) set.add(m[1]!);
+      }
+    }
+    importsOf.set(filePath, set);
+    return set;
+  };
+
+  const mint = (pkg: string, name: string, kind: NodeKind): string => {
+    const key = `${pkg}:${name}`;
+    let id = minted.get(key);
+    if (id) return id;
+    id = `stdlib:${key}`;
+    queries.insertNode({
+      id,
+      kind,
+      name,
+      qualifiedName: `${pkg}::${name}`,
+      filePath: `${pkg.replace(/\./g, '/')}/${name}.cj`,
+      language: 'cangjie',
+      startLine: 0,
+      endLine: 0,
+      startColumn: 0,
+      endColumn: 0,
+      isExported: true,
+      updatedAt: Date.now(),
+    });
+    minted.set(key, id);
+    return id;
+  };
+
+  const ids: string[] = [];
+  let scanned = 0;
+  for (const n of queries.iterateNodesByKind('function')) {
+    if (++scanned % 4096 === 0) await onYield();
+    if (n.language === 'cangjie') ids.push(n.id);
+  }
+  if (ids.length === 0) return edges;
+
+  for (const ref of queries.getUnresolvedReferencesFromNodes(ids, ['calls'])) {
+    if (!ref.filePath) continue;
+    const name = ref.referenceName;
+    if (!name) continue;
+    // A fully qualified stdlib path (`std.math.max(1.0, 2.0)`) resolves by
+    // its own spelling, no import needed.
+    let candidates: string[];
+    let symbol: string;
+    if (name.startsWith('std.') || name.startsWith('stdx.')) {
+      const at = name.lastIndexOf('.');
+      symbol = name.slice(at + 1);
+      candidates = [name.slice(0, at)];
+    } else if (name.includes('.')) {
+      continue; // member call on a type or value — phase 2, not the table's
+    } else {
+      symbol = name;
+      candidates = [...imports(ref.filePath)];
+    }
+    const found: Array<[string, NodeKind]> = [];
+    for (const pkg of candidates) {
+      const table = CANGJIE_STDLIB[pkg];
+      if (!table) continue;
+      if (table.funcs[symbol]) found.push([pkg, 'function']);
+      else if (table.types[symbol]) found.push([pkg, table.types[symbol] as NodeKind]);
+    }
+    if (found.length !== 1) continue;
+    const [pkg, kind] = found[0]!;
+    const target = mint(pkg, symbol, kind);
+    const key = `${ref.fromNodeId}>${target}`;
+    if (edgeSeen.has(key)) continue;
+    edgeSeen.add(key);
+    edges.push({
+      source: ref.fromNodeId,
+      target,
+      kind: 'calls',
+      line: ref.line,
+      provenance: 'heuristic',
+      metadata: { synthesizedBy: 'cangjie-stdlib', stdlib: pkg, via: symbol },
+    });
+  }
+  return edges;
+}
+
 async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
@@ -5784,6 +5893,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cangjieObjcImplEdges', gate: (has) => has('cangjie') && has('objc'), run: (_q, c, y) => cangjieObjcImplEdges(c, y) },
   { name: 'cangjieJavaNativeEdges', gate: (has) => has('cangjie') && has('java'), run: (q, c, y) => cangjieJavaNativeEdges(q, c, y) },
   { name: 'cangjieCommonSpecificEdges', gate: (has) => has('cangjie'), run: (q, c, y) => cangjieCommonSpecificEdges(q, c, y) },
+  { name: 'cangjieStdlibEdges', gate: (has) => has('cangjie'), run: (q, c, y) => cangjieStdlibEdges(q, c, y) },
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },

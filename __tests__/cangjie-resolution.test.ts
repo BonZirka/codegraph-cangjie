@@ -548,7 +548,7 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     for (const sp of specifics) expect(targets).toContain(sp.id);
     // bar has no specific — no edge, and no edge to the wrong name.
     const bar = cg.getNodesByKind('function').find((n) => n.name === 'bar' && (n.decorators ?? []).includes('common'));
-    expect(cg.getOutgoingEdges(bar!.id, ['calls']).some((e) => e.provenance === 'heuristic')).toBe(false);
+    expect(cg.getOutgoingEdges(bar!.id, ['calls']).some((e) => e.metadata?.synthesizedBy === 'cangjie-common-specific')).toBe(false);
     await cg.close();
   });
 
@@ -1041,6 +1041,95 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
       }
       await cg.close();
     }
+  });
+
+  it('N*: stdlib calls resolve through the table read from the stdlib sources', async () => {
+    writeProject({
+      'src/main.cj': [
+        'import std.math.*',
+        'import std.collection.*',
+        '',
+        'package app',
+        '',
+        'func main(): Float64 {',
+        '    let x = sin(0.5)',
+        '    println("hi")',
+        '    return x',
+        '}',
+        '',
+        'func build(): ArrayList<Int64> {',
+        '    let a = ArrayList<Int64>()',
+        '    a.append(1)',
+        '    return a',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const edgesFrom = (fnName: string) => {
+      const fn = cg.getNodesByKind('function').find((n) => n.name === fnName);
+      expect(fn, `${fnName} exists`).toBeDefined();
+      return cg.getOutgoingEdges(fn!.id, ['calls']).map((e) => {
+        const t = cg.getNodesByKind('function').find((n) => n.id === e.target)
+          ?? cg.getNodesByKind('class').find((n) => n.id === e.target);
+        return { name: t?.name, kind: t?.kind, meta: e.metadata, id: e.target };
+      });
+    };
+    // sin: an imported package's top-level function.
+    const sin = edgesFrom('main').filter((e) => e.name === 'sin');
+    expect(sin.length, 'sin pairs once').toBe(1);
+    expect(sin[0]!.id).toBe('stdlib:std.math:sin');
+    expect(sin[0]!.meta?.synthesizedBy).toBe('cangjie-stdlib');
+    expect(sin[0]!.meta?.stdlib).toBe('std.math');
+    // println: std.core, no import needed.
+    expect(edgesFrom('main').some((e) => e.id === 'stdlib:std.core:println'), 'println').toBe(true);
+    // a fully qualified spelling would arrive bare anyway (the extractor
+    // keeps only the last segment for dot paths), so the import covers it.
+    // a bare constructor call mints the type at its real kind.
+    const ctor = edgesFrom('build').find((e) => e.name === 'ArrayList');
+    expect(ctor, 'ArrayList ctor').toBeDefined();
+    expect(ctor!.kind).toBe('class');
+    // a member call on the instance stays phase-2: no false edge.
+    expect(edgesFrom('build').some((e) => e.name === 'append'), 'no append guess').toBe(false);
+    await cg.close();
+  });
+
+  it('N*: an ambiguous or unknown stdlib name is skipped; one import disambiguates', async () => {
+    writeProject({
+      'src/a.cj': [
+        'import std.math.*',
+        'import std.math.numeric.*',
+        '',
+        'package app',
+        '',
+        'func g(): Int64 {',
+        '    gcd(12, 18)',
+        '    utterlyUnknown(1)',
+        '    return 0',
+        '}',
+      ].join('\n'),
+      'src/b.cj': [
+        'import std.fs.*',
+        '',
+        'package app',
+        '',
+        'func f(): Unit {',
+        '    copy("a", "b")',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const g = cg.getNodesByKind('function').find((n) => n.name === 'g');
+    expect(g, 'g exists').toBeDefined();
+    const gEdges = cg.getOutgoingEdges(g!.id, ['calls']);
+    // gcd lives in std.math and std.math.numeric, both imported: skipped.
+    expect(gEdges.some((e) => (e.metadata as { via?: string })?.via === 'gcd'), 'no ambiguous gcd').toBe(false);
+    expect(gEdges.length, 'unknown untouched').toBe(0);
+    // copy lives in std.fs and std.io; only std.fs is imported: resolves.
+    const f = cg.getNodesByKind('function').find((n) => n.name === 'f');
+    expect(f, 'f exists').toBeDefined();
+    const copy = cg.getOutgoingEdges(f!.id, ['calls']).find((e) => e.target === 'stdlib:std.fs:copy');
+    expect(copy, 'copy disambiguated by its import').toBeDefined();
+    await cg.close();
   });
 
   it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
