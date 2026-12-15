@@ -81,7 +81,7 @@ function parseCjpmToml(text: string): CjpmModule {
       }
       continue;
     }
-    const kv = /^([a-zA-Z-]+)\s*=\s*(.*)$/.exec(line);
+    const kv = /^([A-Za-z_][\w-]*)\s*=\s*(.*)$/.exec(line);
     if (!kv) continue;
     const key = kv[1]!;
     const value = kv[2]!;

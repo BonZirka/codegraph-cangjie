@@ -716,6 +716,8 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
         files['cjpm.toml'] = ['[package]', 'name = "f"', '', featureTable].join('\n');
       }
       writeProject(files);
+      // The oracle's reachability, from the same inputs discovery sees: the
+      // root, any module holding cangjie files, then the dependency edges.
       const cg = await indexOfProject();
       const commonF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('common'));
       const specificF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('specific'));
@@ -728,6 +730,168 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
       // over an arbitrary DAG, a cycle, or a two-module split, alike.
       expect(meta.features?.specific, `seed ${shape.seed}: specific trail`).toEqual(closure([ids[0]!], mappings));
       expect(meta.features?.common, `seed ${shape.seed}: common trail`).toEqual(closure(headerFeatures, mappings));
+      await cg.close();
+    }
+  });
+
+  it('the module dependency graph resolves — fuzzed module DAGs, cycles, shared ids', async () => {
+    const mulberry32 = (a: number) => () => {
+      a |= 0; a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const closure = (roots: string[], mappings: Map<string, string[]>): string[] => {
+      const out = new Set<string>();
+      const walk = (f: string, seen: Set<string>): void => {
+        if (seen.has(f)) return;
+        seen.add(f);
+        out.add(f);
+        for (const m of mappings.get(f) ?? []) walk(m, seen);
+      };
+      for (const r of roots) walk(r, new Set());
+      return [...out].sort();
+    };
+
+    const shapes: Array<{ seed: number; cycle: boolean; dangling: boolean; escape: boolean; modules: number }> = [
+      { seed: 3, cycle: false, dangling: false, escape: false, modules: 3 },
+      { seed: 31, cycle: false, dangling: true, escape: false, modules: 4 },
+      { seed: 77, cycle: false, dangling: false, escape: true, modules: 4 },
+      { seed: 91, cycle: true, dangling: false, escape: false, modules: 3 },
+      { seed: 123, cycle: false, dangling: false, escape: false, modules: 6 },
+    ];
+
+    for (const shape of shapes) {
+      const rand = mulberry32(shape.seed);
+      const moduleCount = shape.modules;
+      const modIds = Array.from({ length: moduleCount }, (_, i) => `m${i}`);
+      // Dependency DAG: a module depends on 1-2 EARLIER modules (cjpm points
+      // down), plus the optional cycle (the last depends on the first) and
+      // the optional dangling/escaping entries.
+      const deps = new Map<string, string[]>();
+      for (let i = 1; i < moduleCount; i++) {
+        const count = 1 + Math.floor(rand() * 2);
+        const set = new Set<string>();
+        for (let k = 0; k < count && set.size < i; k++) set.add(modIds[Math.floor(rand() * i)]!);
+        deps.set(modIds[i]!, [...set]);
+      }
+      if (shape.cycle) deps.set(modIds[moduleCount - 1]!, [modIds[0]!]);
+      // The feature tables: some ids are namespaced per module, some SHARED
+      // across modules with different mappings — the registry unions them.
+      const union = new Map<string, string[]>();
+      const tables = new Map<string, Array<{ id: string; mapping: string[] }>>();
+      for (let i = 0; i < moduleCount; i++) {
+        const table: Array<{ id: string; mapping: string[] }> = [];
+        const count = Math.floor(rand() * 3);
+        for (let k = 0; k < count; k++) {
+          const shared = rand() < 0.35;
+          const id = shared ? 'user.shared.f' + Math.floor(rand() * 2) : `user.m${i}.f${k}`;
+          const mapping = ids0Of(rand, i, moduleCount);
+          table.push({ id, mapping });
+          union.set(id, [...new Set([...(union.get(id) ?? []), ...mapping])]);
+        }
+        tables.set(modIds[i]!, table);
+      }
+      function ids0Of(r: () => number, self: number, total: number): string[] {
+        // Expand into other modules' namespaces, sometimes self.
+        const out: string[] = [];
+        const n = Math.floor(r() * 2);
+        for (let k = 0; k <= n; k++) {
+          const target = Math.floor(r() * total);
+          out.push(`user.m${target === self ? (target + 1) % total : target}.f${Math.floor(r() * 3)}`);
+        }
+        return out;
+      }
+      // The common lives in the LAST module; the specific's header names a
+      // feature whose expansion crosses modules.
+      const deepest = modIds[moduleCount - 1]!;
+      const headerFeature = 'user.m0.f0';
+
+      const files: Record<string, string> = {
+        [`${deepest}/src/Common.cj`]: [
+          'package deepest',
+          '',
+          'public common func f(): Unit { () }',
+        ].join('\n'),
+        [`${deepest}/src/Plat.cj`]: [
+          `features { ${headerFeature} }`,
+          'package deepest',
+          '',
+          'public specific func f(): Unit { () }',
+        ].join('\n'),
+      };
+      // The root package depends on the first module; every other module's
+      // manifest declares its own dependencies. Dangling and escaping deps
+      // ride along — discovery must shrug them off.
+      const rootDeps = [`m1 = { path = "m1" }`];
+      if (shape.dangling) rootDeps.push(`ghost = { path = "ghost" }`);
+      // The root's declared dependency, for the oracle's reachability walk —
+      // the manifest line above is its source of truth.
+      deps.set('m0', ['m1']);
+      // The root module IS the project root: its tables ride the root
+      // manifest, not a m0/ directory that exists nowhere.
+      const rootTables = (tables.get('m0') ?? [])
+        .map((t) => ['', '[[feature]]', `name = "${t.id}"`, `mapping = [ ${t.mapping.map((x) => `"${x}"`).join(', ')} ]`].join('\n'))
+        .join('\n');
+      files['cjpm.toml'] = ['[package]', 'name = "m0"', '', '[dependencies]', ...rootDeps].join('\n') + rootTables;
+      for (let i = 1; i < moduleCount; i++) {
+        const lines = ['[package]', `name = "${modIds[i]}"`, '', '[dependencies]'];
+        for (const dep of deps.get(modIds[i]!) ?? []) {
+          const rel = dep === modIds[0] ? (i === 1 ? '../cjpm.toml' : `../${modIds[0]}`) : `../${dep}`;
+          if (rel !== '../cjpm.toml') lines.push(`${dep} = { path = "${rel}" }`);
+        }
+        if (shape.escape && i === 1) lines.push(`outside = { path = "../../../outside" }`);
+        for (const t of tables.get(modIds[i]!) ?? []) {
+          lines.push('', '[[feature]]', `name = "${t.id}"`, `mapping = [ ${t.mapping.map((x) => `"${x}"`).join(', ')} ]`);
+        }
+        files[`${modIds[i]}/cjpm.toml`] = lines.join('\n');
+      }
+      writeProject(files);
+      // The oracle's reachability, from the same inputs discovery sees: the
+      // root, any module holding cangjie files, then the dependency edges.
+      const discovered = new Set<string>(['m0']);
+      for (const file of Object.keys(files)) {
+        if (file.endsWith('.cj')) {
+          const mod = file.includes('/') ? file.slice(0, file.indexOf('/')) : 'm0';
+          if (modIds.includes(mod)) discovered.add(mod);
+        }
+      }
+      const reachQueue = [...discovered];
+      while (reachQueue.length > 0) {
+        const mod = reachQueue.shift()!;
+        for (const dep of deps.get(mod) ?? []) {
+          if (!discovered.has(dep)) {
+            discovered.add(dep);
+            reachQueue.push(dep);
+          }
+        }
+      }
+      const reachableUnion = new Map<string, string[]>();
+      for (const mod of modIds) {
+        if (!discovered.has(mod)) continue;
+        for (const t of tables.get(mod) ?? []) {
+          reachableUnion.set(t.id, [...new Set([...(reachableUnion.get(t.id) ?? []), ...t.mapping])]);
+        }
+      }
+      const cg = await indexOfProject();
+      const commonF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('common'));
+      const specificF = cg.getNodesByKind('function').find((n) => n.name === 'f' && (n.decorators ?? []).includes('specific'));
+      expect(commonF, `seed ${shape.seed}: common missing`).toBeDefined();
+      expect(specificF, `seed ${shape.seed}: specific missing`).toBeDefined();
+      const edge = cg.getOutgoingEdges(commonF!.id, ['calls']).find((e) => e.target === specificF!.id);
+      expect(edge, `seed ${shape.seed}: no pairing edge`).toBeDefined();
+      const meta = edge!.metadata as { features?: { specific?: string[] } };
+      if (process.env.CJ_FUZZ_DEBUG) {
+        console.error(`SEED ${shape.seed} files:`, JSON.stringify(files));
+        console.error(`SEED ${shape.seed} reachable union:`, JSON.stringify([...reachableUnion.entries()]));
+        console.error(`SEED ${shape.seed} trail:`, JSON.stringify(meta.features?.specific), 'oracle:', JSON.stringify(closure([headerFeature], reachableUnion)));
+      }
+      // The union of the REACHABLE modules' tables — the root, the modules
+      // that hold cangjie files, and everything the dependency edges reach —
+      // closed from the header. An orphan module (nothing depends on it, no
+      // sources of its own) is outside cjpm's build tree: its mappings do
+      // not apply, exactly as the compiler would not read them.
+      expect(meta.features?.specific, `seed ${shape.seed}: trail`).toEqual(closure([headerFeature], reachableUnion));
       await cg.close();
     }
   });
