@@ -3719,6 +3719,58 @@ async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: Resolution
       const key = `${cand.id}>${sp.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      // The member-level merge arithmetic: a specific type declaration
+      // MERGES with its common — same-name members specialize (one edge
+      // each, the only members with two nodes to link), common-only
+      // members carry over into the specific build (inherited, metadata
+      // only: no separate node exists for them), specific-only members are
+      // additions. Constructors are skipped (named after their type);
+      // functions and plain declarations have no members to merge.
+      let members: { inherited: string[]; specialized: string[]; added: string[] } | undefined;
+      if (cand.kind === 'class' || cand.kind === 'interface' || cand.kind === 'struct' || cand.kind === 'enum') {
+        const membersOf = (owner: Node): Node[] =>
+          queries
+            .getOutgoingEdges(owner.id, ['contains'])
+            .map((e) => queries.getNodeById(e.target))
+            .filter(
+              (n): n is Node =>
+                !!n && (n.kind === 'method' || n.kind === 'function' || n.kind === 'property' || n.kind === 'field') && n.name !== owner.name
+            );
+        const commonMembers = membersOf(cand);
+        const specificMembers = membersOf(sp);
+        const inherited: string[] = [];
+        const specialized: string[] = [];
+        const added: string[] = [];
+        for (const cm of commonMembers) {
+          const match = specificMembers.find((sm) => sm.name === cm.name && sm.kind === cm.kind);
+          if (match) {
+            specialized.push(cm.name);
+            const mkey = `${cm.id}>${match.id}`;
+            if (!seen.has(mkey)) {
+              seen.add(mkey);
+              edges.push({
+                source: cm.id,
+                target: match.id,
+                kind: 'calls',
+                line: cm.startLine,
+                provenance: 'heuristic',
+                metadata: {
+                  synthesizedBy: 'cangjie-common-specific',
+                  memberOf: cand.name,
+                  via: cm.name,
+                  merge: 'specialized',
+                },
+              });
+            }
+          } else {
+            inherited.push(cm.name);
+          }
+        }
+        for (const sm of specificMembers) {
+          if (!commonMembers.some((cm) => cm.name === sm.name && cm.kind === sm.kind)) added.push(sm.name);
+        }
+        members = { inherited: inherited.sort(), specialized: specialized.sort(), added: added.sort() };
+      }
       edges.push({
         source: cand.id,
         target: sp.id,
@@ -3730,6 +3782,7 @@ async function cangjieCommonSpecificEdges(queries: QueryBuilder, ctx: Resolution
           via: sp.name,
           registeredAt: `${sp.filePath}:${sp.startLine}`,
           features: { common: commonFeatures, specific: spFeatures },
+          ...(members ? { members } : {}),
         },
       });
       added++;

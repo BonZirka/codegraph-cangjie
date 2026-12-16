@@ -1434,6 +1434,70 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     }
   });
 
+  it('N*: a specific type merges its members with the common - specialized, inherited, added', async () => {
+    writeProject({
+      'src/common/A.cj': [
+        'features {}',
+        'package mp',
+        '',
+        'public common enum E {',
+        '    E()',
+        '    public func f1(): Int64 { 8 }',
+        '    public func shared(): Int64 { 1 }',
+        '}',
+        '',
+        'public common class C {',
+        '    public func m(): Unit { () }',
+        '    public prop p(): Int64 { 3 }',
+        '}',
+      ].join('\n'),
+      'src/windows/A.cj': [
+        'features { os.windows }',
+        'package mp',
+        '',
+        'public specific enum E {',
+        '    E()',
+        '    public func f2(): Int64 { -1 }',
+        '    public func shared(): Int64 { 2 }',
+        '}',
+        '',
+        'public specific class C {',
+        '    public func m(): Unit { () }',
+        '    public func n(): Unit { () }',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const pairEdge = (typeName: string) => {
+      const common = cg.getNodesByKind('enum').find((n) => n.name === typeName && (n.decorators ?? []).includes('common'))
+        ?? cg.getNodesByKind('class').find((n) => n.name === typeName && (n.decorators ?? []).includes('common'));
+      expect(common, `common ${typeName}`).toBeDefined();
+      const edge = cg.getOutgoingEdges(common!.id, ['calls']).find((e) => e.metadata?.synthesizedBy === 'cangjie-common-specific');
+      expect(edge, `pairing edge for ${typeName}`).toBeDefined();
+      return { edge: edge!, target: cg.getNodesByKind('enum').find((n) => n.id === edge!.target) ?? cg.getNodesByKind('class').find((n) => n.id === edge!.target)! };
+    };
+    // The enum: f1 only in the common (inherited), f2 only in the specific
+    // (added), shared in both (specialized, with a member-level edge).
+    const e = pairEdge('E');
+    expect(e.edge.metadata?.members).toEqual({ inherited: ['f1'], specialized: ['shared'], added: ['f2'] });
+    const memberEdges = cg.getOutgoingEdges(
+      cg.getNodesByKind('method').find((n) => n.name === 'shared' && n.filePath.includes('common'))!.id,
+      ['calls']
+    ).filter((x) => x.metadata?.merge === 'specialized');
+    expect(memberEdges.length).toBe(1);
+    expect(cg.getNodesByKind('method').find((n) => n.id === memberEdges[0]!.target)?.filePath.includes('windows')).toBe(true);
+    // The class: m specializes (edge), p is inherited, n is added.
+    const c = pairEdge('C');
+    expect(c.edge.metadata?.members).toEqual({ inherited: ['p'], specialized: ['m'], added: ['n'] });
+    const cm = cg.getNodesByKind('method').find((n) => n.name === 'm' && n.filePath.includes('common'))!;
+    const cMember = cg.getOutgoingEdges(cm.id, ['calls']).filter((x) => x.metadata?.merge === 'specialized');
+    expect(cMember.length).toBe(1);
+    // Function declarations pair without member metadata (nothing to merge).
+    const commonFoo = cg.getNodesByKind('function').find((n) => n.name === 'fnPair' && (n.decorators ?? []).includes('common'));
+    expect(commonFoo).toBeUndefined(); // sanity: no such name in this fixture
+    await cg.close();
+  });
+
   it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
     writeProject({
       'src/Common.cj': [
