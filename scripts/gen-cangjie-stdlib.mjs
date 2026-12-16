@@ -10,14 +10,20 @@
  *   <root>/libs/std/<package>[/<subpackage>]/*.cj
  *
  * What is kept, per package path (`std.math`, `std.crypto.digest`, …):
- *   funcs — the top-level `public func` declarations, column 0, as
- *           name → `params/results` (the arity shape go-stdlib-methods
- *           uses, so the same gate applies if the call ever carries one).
- *           Native-backend files (`native.cj`, `*_cjnative.cj`) are skipped:
- *           they re-declare the same surface per backend.
- *   types — the top-level `public class|interface|struct|enum` names, with
- *           their kind, so a bare constructor call (`ArrayList<Int64>()`)
- *           has a target and the kind is the real one.
+ *   funcs   — the top-level `public func` declarations, column 0, as
+ *             name → `params/results` (the arity shape go-stdlib-methods
+ *             uses, so the same gate applies if the call ever carries one).
+ *             Native-backend files (`native.cj`, `*_cjnative.cj`) are skipped:
+ *             they re-declare the same surface per backend.
+ *   types   — the top-level `public class|interface|struct|enum` names, with
+ *             their kind, so a bare constructor call (`ArrayList<Int64>()`)
+ *             has a target and the kind is the real one.
+ *   members — the members each type carries in this package: the bodies of
+ *             its own declarations (funcs, statics, props) plus everything
+ *             its `extend` blocks attach (an `extend Int64` in std.core is
+ *             where the builtin types' methods live). A brace-depth scan,
+ *             because member declarations are indented and `${…}`
+ *             interpolation inside bodies balances itself.
  *
  * The `native` subdirectories are skipped entirely — they are platform
  * backends of their parent package, not packages of their own.
@@ -55,11 +61,62 @@ const paramCount = (params) => {
 const FUNC_RE = /^public (?:unsafe |open |redef )?func (\w+)\s*\(([^)]*)\)([^{]*)\{/gm;
 const TYPE_RE = /^public (?:open |abstract |sealed )?(class|interface|struct|enum) (\w+)/gm;
 
-const packages = new Map(); // 'std.math' -> { funcs: Map, types: Map }
+const packages = new Map(); // 'std.math' -> { funcs: Map, types: Map, members: Map<type, Map<member, Set>> }
 const pkgAt = (key) => {
   let p = packages.get(key);
-  if (!p) packages.set(key, (p = { funcs: new Map(), types: new Map() }));
+  if (!p) packages.set(key, (p = { funcs: new Map(), types: new Map(), members: new Map() }));
   return p;
+};
+
+// One line's brace delta; `${x}` interpolation balances itself, comments are
+// stripped before the scan, and string literals with lone braces are rare
+// enough in declaration files to accept.
+const braceDelta = (line) => {
+  let d = 0;
+  for (const ch of line) {
+    if (ch === '{') d++;
+    else if (ch === '}') d--;
+  }
+  return d;
+};
+const MEMBER_RE = /^\s+(?:@\S+\s+)*(?:public\s+)?(?:open\s+|redef\s+|static\s+|unsafe\s+|const\s+)*(func|prop)\s+(\w+)/;
+const TYPE_HEAD_RE = /^public (?:open |abstract |sealed )?(class|interface|struct|enum) (\w+)/;
+const EXTEND_HEAD_RE = /^(?:public )?extend\s+(?:<[^>]*>\s*)?([A-Za-z_][\w]*)/;
+
+// The member scan for one file: every `public func|prop` inside a type body
+// or an extend block, credited to the type the block targets.
+const scanMembers = (text, pkg) => {
+  const lines = text.split('\n');
+  let depth = 0;
+  let owner = null;
+  let bodyOpen = false;
+  for (const line of lines) {
+    if (depth === 0) {
+      const t = TYPE_HEAD_RE.exec(line);
+      const e = t ? null : EXTEND_HEAD_RE.exec(line);
+      if (t) owner = t[2];
+      else if (e) owner = e[1];
+      else owner = null;
+      bodyOpen = false;
+    } else if (owner) {
+      const m = MEMBER_RE.exec(line);
+      if (m) {
+        if (!pkg.members.has(owner)) pkg.members.set(owner, new Map());
+        const members = pkg.members.get(owner);
+        if (!members.has(m[2])) members.set(m[2], new Set());
+        // Arity: props carry none (a read, not a call).
+        members.get(m[2]).add(m[1] === 'prop' ? 'prop' : 'func');
+      }
+    }
+    const delta = braceDelta(line);
+    if (owner) {
+      if (!bodyOpen && delta > 0) bodyOpen = true;
+      depth += delta;
+      if (bodyOpen && depth <= 0) owner = null;
+    } else {
+      depth += delta;
+    }
+  }
 };
 
 const walkPackage = (dir, key) => {
@@ -78,6 +135,7 @@ const walkPackage = (dir, key) => {
       for (const m of text.matchAll(TYPE_RE)) {
         pkg.types.set(m[2], m[1]);
       }
+      scanMembers(text, pkg);
     }
   }
 };
@@ -107,6 +165,7 @@ out.push(' */');
 out.push('export const CANGJIE_STDLIB: Readonly<Record<string, {');
 out.push('  funcs: Readonly<Record<string, string>>;');
 out.push('  types: Readonly<Record<string, string>>;');
+out.push('  members: Readonly<Record<string, Readonly<Record<string, string>>>>;');
 out.push('}>> = {');
 for (const key of [...packages.keys()].sort()) {
   const { funcs, types } = packages.get(key);
@@ -116,6 +175,14 @@ for (const key of [...packages.keys()].sort()) {
   out.push('    },');
   out.push('    types: {');
   for (const [name, kind] of [...types.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) out.push(`      ${JSON.stringify(name)}: '${kind}',`);
+  out.push('    },');
+  out.push('    members: {');
+  const { members } = packages.get(key);
+  for (const [type, ms] of [...members.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    out.push(`      ${JSON.stringify(type)}: {`);
+    for (const [name, arities] of [...ms.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) out.push(`        ${JSON.stringify(name)}: '${sortSet(arities)}',`);
+    out.push('      },');
+  }
   out.push('    },');
   out.push('  },');
 }

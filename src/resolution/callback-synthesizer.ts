@@ -3825,17 +3825,18 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
     return set;
   };
 
-  const mint = (pkg: string, name: string, kind: NodeKind): string => {
-    const key = `${pkg}:${name}`;
+  const mint = (pkg: string, name: string, kind: NodeKind, owner?: string): string => {
+    const key = owner ? `${pkg}:${owner}.${name}` : `${pkg}:${name}`;
     let id = minted.get(key);
     if (id) return id;
     id = `stdlib:${key}`;
+    const pkgPath = pkg.replace(/\./g, '/');
     queries.insertNode({
       id,
       kind,
       name,
-      qualifiedName: `${pkg}::${name}`,
-      filePath: `${pkg.replace(/\./g, '/')}/${name}.cj`,
+      qualifiedName: owner ? `${pkg}::${owner}::${name}` : `${pkg}::${name}`,
+      filePath: owner ? `${pkgPath}/${owner}/${name}.cj` : `${pkgPath}/${name}.cj`,
       language: 'cangjie',
       startLine: 0,
       endLine: 0,
@@ -3849,12 +3850,57 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
   };
 
   const ids: string[] = [];
+  const nodesById = new Map<string, Node>();
   let scanned = 0;
   for (const n of queries.iterateNodesByKind('function')) {
     if (++scanned % 4096 === 0) await onYield();
-    if (n.language === 'cangjie') ids.push(n.id);
+    if (n.language === 'cangjie') {
+      ids.push(n.id);
+      nodesById.set(n.id, n);
+    }
   }
   if (ids.length === 0) return edges;
+
+  // A member call's receiver type, read the way declare-before-use allows:
+  // a constructed receiver's type is written in the reference itself
+  // (`Widget().tuned`), otherwise the last binding of the receiver in the
+  // caller's own span decides — an annotation (`x: Int64`, a param or a
+  // let), an initializing constructor (`let a = ArrayList<Int64>()`), or a
+  // literal (`"…"`, a number, a boolean). No binding and a capitalized
+  // receiver is a type's own static (`Int64.parse`). Everything else stays
+  // unresolved — honest absence, never a guessed type.
+  const receiverType = (recv: string, filePath: string, line: number, caller: Node): string | null => {
+    const ctor = /^([A-Za-z_]\w*)\(/.exec(recv);
+    if (ctor) return ctor[1]!;
+    const lines = ctx.getFileLines?.(filePath) ?? ctx.readFile(filePath)?.split(/\r?\n/) ?? [];
+    if (lines.length === 0) return null;
+    const esc = recv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const declRe = new RegExp(`(?:let\\s+|var\\s+)?\\b${esc}\\s*:\\s*([A-Za-z_][\\w.]*)`);
+    const initRe = new RegExp(`(?:let\\s+|var\\s+)?\\b${esc}\\s*=\\s*([A-Za-z_][\\w]*)`);
+    let type: string | null = null;
+    for (let i = Math.max(0, caller.startLine - 1); i < Math.min(lines.length, line); i++) {
+      const line = lines[i]!;
+      const d = declRe.exec(line);
+      if (d) {
+        type = d[1]!;
+        continue;
+      }
+      const v = initRe.exec(line);
+      if (v) {
+        type = v[1]!;
+        continue;
+      }
+      if (/\b(?:let|var)\s/.test(line) && new RegExp(`\\b${esc}\\s*=`).test(line)) {
+        const lit = /=\s*(.+?)\s*$/.exec(line)?.[1] ?? '';
+        if (/^\d+\.\d/.test(lit)) type = 'Float64';
+        else if (/^\d+/.test(lit)) type = 'Int64';
+        else if (/^"/.test(lit)) type = 'String';
+        else if (/^(true|false)\b/.test(lit)) type = 'Bool';
+      }
+    }
+    if (type) return type;
+    return /^[A-Z]/.test(recv) ? recv : null;
+  };
 
   for (const ref of queries.getUnresolvedReferencesFromNodes(ids, ['calls'])) {
     if (!ref.filePath) continue;
@@ -3864,12 +3910,25 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
     // its own spelling, no import needed.
     let candidates: string[];
     let symbol: string;
+    let kind: NodeKind | null = null;
+    let receiver: string | undefined;
     if (name.startsWith('std.') || name.startsWith('stdx.')) {
       const at = name.lastIndexOf('.');
       symbol = name.slice(at + 1);
       candidates = [name.slice(0, at)];
     } else if (name.includes('.')) {
-      continue; // member call on a type or value — phase 2, not the table's
+      // A member call (`a.append(1)`, `x.count()`, `Int64.parse(s)`): the
+      // receiver's type decides, and the table has it per package — the
+      // type's own body plus everything its extends attach.
+      const at = name.lastIndexOf('.');
+      symbol = name.slice(at + 1);
+      const recv = name.slice(0, at);
+      const caller = nodesById.get(ref.fromNodeId);
+      if (!caller) continue;
+      const type = receiverType(recv, ref.filePath, ref.line, caller);
+      if (!type) continue;
+      receiver = type;
+      candidates = [...imports(ref.filePath)];
     } else {
       symbol = name;
       candidates = [...imports(ref.filePath)];
@@ -3878,12 +3937,16 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
     for (const pkg of candidates) {
       const table = CANGJIE_STDLIB[pkg];
       if (!table) continue;
-      if (table.funcs[symbol]) found.push([pkg, 'function']);
+      if (receiver !== undefined) {
+        if (table.members?.[receiver]?.[symbol]) found.push([pkg, 'method']);
+      } else if (table.funcs[symbol]) found.push([pkg, 'function']);
       else if (table.types[symbol]) found.push([pkg, table.types[symbol] as NodeKind]);
     }
     if (found.length !== 1) continue;
-    const [pkg, kind] = found[0]!;
-    const target = mint(pkg, symbol, kind);
+    const [pkg, resolvedKind] = found[0]!;
+    kind = resolvedKind;
+    if (kind === null) continue;
+    const target = mint(pkg, symbol, kind, receiver);
     const key = `${ref.fromNodeId}>${target}`;
     if (edgeSeen.has(key)) continue;
     edgeSeen.add(key);
@@ -3893,7 +3956,12 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
       kind: 'calls',
       line: ref.line,
       provenance: 'heuristic',
-      metadata: { synthesizedBy: 'cangjie-stdlib', stdlib: pkg, via: symbol },
+      metadata: {
+        synthesizedBy: 'cangjie-stdlib',
+        stdlib: pkg,
+        via: receiver ? `${receiver}.${symbol}` : symbol,
+        ...(receiver ? { receiver } : {}),
+      },
     });
   }
   return edges;

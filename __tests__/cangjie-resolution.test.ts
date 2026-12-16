@@ -1059,7 +1059,7 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
         '',
         'func build(): ArrayList<Int64> {',
         '    let a = ArrayList<Int64>()',
-        '    a.append(1)',
+        '    a.add(1)',
         '    return a',
         '}',
       ].join('\n'),
@@ -1090,6 +1090,47 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     expect(ctor!.kind).toBe('class');
     // a member call on the instance stays phase-2: no false edge.
     expect(edgesFrom('build').some((e) => e.name === 'append'), 'no append guess').toBe(false);
+    await cg.close();
+  });
+
+  it('N*: member calls resolve through the stdlib member table - the receiver decides', async () => {
+    writeProject({
+      'src/main.cj': [
+        'import std.collection.*',
+        '',
+        'package app',
+        '',
+        'func build(): Unit {',
+        '    let a = ArrayList<Int64>()',
+        '    a.add(1)',
+        '    let n: Int64 = 5',
+        '    n.toString()',
+        '    Int64.Max',
+        '    let s = "hi"',
+        '    s.hashCode()',
+        '    ghost.unknown()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const build = cg.getNodesByKind('function').find((n) => n.name === 'build');
+    expect(build).toBeDefined();
+    const memberEdges = cg.getOutgoingEdges(build!.id, ['calls']).filter((e) => e.metadata?.synthesizedBy === 'cangjie-stdlib' && e.metadata?.receiver);
+    const byVia = new Map(memberEdges.map((e) => [e.metadata?.via as string, e]));
+    // The ctor-initialized receiver: `let a = ArrayList<Int64>()` types `a`.
+    const append = byVia.get('ArrayList.add');
+    expect(append, 'a.add resolves').toBeDefined();
+    const appendNode = cg.getNodesByKind('method').find((n) => n.id === append!.target);
+    expect(appendNode?.qualifiedName).toBe('std.collection::ArrayList::add');
+    expect(appendNode?.filePath).toBe('std/collection/ArrayList/add.cj');
+    // The annotated receiver: `let n: Int64 = 5` - and the builtin's own
+    // extends land in std.core, no import needed.
+    expect(byVia.get('Int64.toString'), 'n.toString resolves').toBeDefined();
+    // The literal receiver: `let s = "hi"` types `s` as String.
+    expect(byVia.get('String.hashCode'), 's.hashCode resolves').toBeDefined();
+    // No receiver binding at all: ghost stays unresolved.
+    expect(byVia.get('unknown'), 'no guess for ghost').toBeUndefined();
+    expect(memberEdges.every((e) => (e.metadata?.receiver as string).length > 0)).toBe(true);
     await cg.close();
   });
 
