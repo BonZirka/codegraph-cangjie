@@ -1132,6 +1132,110 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('N*: a platform caller falls back to the common and never invents a cross-platform link', async () => {
+    writeProject({
+      'src/common/Foo.cj': [
+        'features {}',
+        'package mp',
+        '',
+        'public common func foo(): Unit { () }',
+      ].join('\n'),
+      'src/linux/Foo.cj': [
+        'features { os.linux }',
+        'package mp',
+        '',
+        'public specific func foo(): Unit { () }',
+        '',
+        'public specific func linuxOnly(): Unit { () }',
+      ].join('\n'),
+      'src/windows/Foo.cj': [
+        'features { os.windows }',
+        'package mp',
+        '',
+        'public func bar(): Unit {',
+        '    foo()',
+        '    linuxOnly()',
+        '}',
+      ].join('\n'),
+      'src/linux2/Foo.cj': [
+        'features { os.linux }',
+        'package mp',
+        '',
+        'public func shadowCall(): Unit {',
+        '    foo()',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const dispatchFrom = (fnName: string, filePart: string) => {
+      const fn = cg.getNodesByKind('function').find((n) => n.name === fnName && n.filePath.includes(filePart));
+      expect(fn, `${fnName} in ${filePart}`).toBeDefined();
+      return cg.getOutgoingEdges(fn!.id, ['calls']).filter((e) => e.metadata?.synthesizedBy === 'cangjie-platform-dispatch');
+    };
+    const commonFoo = cg.getNodesByKind('function').find((n) => n.name === 'foo' && n.filePath.includes('common'));
+    // The windows call: no windows specific exists, so the common is the
+    // binding every build carries — the fallback.
+    const fb = dispatchFrom('bar', 'windows');
+    expect(fb.length).toBe(1);
+    expect(fb[0]!.target).toBe(commonFoo!.id);
+    expect(fb[0]!.metadata?.fallback).toBe(true);
+    expect(fb[0]!.metadata?.callerFeatures).toEqual(['os.windows']);
+    expect(fb[0]!.metadata?.memberFeatures).toEqual([]);
+    // linuxOnly is platform-only to another platform: no edge — that call
+    // would not link, and the graph says so by silence.
+    expect(fb.some((e) => e.metadata?.via === 'linuxOnly')).toBe(false);
+    // The same-platform caller in another file gets the shadow: the linux
+    // specific, never the common.
+    const shadow = dispatchFrom('shadowCall', 'linux2');
+    const linuxFoo = cg.getNodesByKind('function').find((n) => n.name === 'foo' && n.filePath.includes('/linux/'));
+    expect(shadow.length).toBe(1);
+    expect(shadow[0]!.target).toBe(linuxFoo!.id);
+    expect(shadow[0]!.metadata?.shadow).toBe(true);
+    await cg.close();
+  });
+
+  it('N*: a common or root caller dispatches to the whole platform family', async () => {
+    writeProject({
+      'src/main.cj': [
+        'import mp.*',
+        '',
+        'func main(): Unit {',
+        '    test_plat2()',
+        '}',
+      ].join('\n'),
+      'src/mp/linux.cj': [
+        'features { os.linux }',
+        'package mp',
+        '',
+        'public specific func test_plat2(): Unit { () }',
+      ].join('\n'),
+      'src/mp/darwin.cj': [
+        'features { os.darwin }',
+        'package mp',
+        '',
+        'public specific func test_plat2(): Unit { () }',
+      ].join('\n'),
+      'src/mp/windows.cj': [
+        'features { os.windows }',
+        'package mp',
+        '',
+        'public specific func test_plat2(): Unit { () }',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    const main = cg.getNodesByKind('function').find((n) => n.name === 'main');
+    expect(main).toBeDefined();
+    const dispatch = cg.getOutgoingEdges(main!.id, ['calls']).filter((e) => e.metadata?.synthesizedBy === 'cangjie-platform-dispatch');
+    // No platform context in main, and no common exists: every platform's
+    // specific is a possible binding — the dispatch set is the family.
+    const targets = dispatch.map((e) => e.target).sort();
+    const family = cg.getNodesByKind('function').filter((n) => n.name === 'test_plat2' && n.filePath.includes('mp/')).map((n) => n.id).sort();
+    expect(dispatch.length).toBe(3);
+    expect(targets).toEqual(family);
+    expect(dispatch.every((e) => e.metadata?.fallback === undefined && e.metadata?.shadow === undefined)).toBe(true);
+    await cg.close();
+  });
+
   it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
     writeProject({
       'src/Common.cj': [

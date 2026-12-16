@@ -51,7 +51,7 @@ import { resolveImportPath } from './import-resolver';
 import { loadCangjieWorkspaceFeatures, CangjieWorkspaceFeatures } from './cjpm-workspace';
 import { classHeadSupertypes, cppSpecializationArguments, crossesCodeBoundary, goRefQualification, isManualMockHiddenFrom, isManualMockPath, jsCodeBindsName } from './name-matcher';
 import { goStdlibMethods } from './go-stdlib-methods';
-import { CANGJIE_STDLIB } from './cangjie-stdlib';
+import { CANGJIE_STDLIB, isCangjieStdlibPackage } from './cangjie-stdlib';
 import { overrideFilter } from './override-parameters';
 import { declaredComponent, exportedComponent, lazyValueModules, wrappedComponentName } from './frameworks/react';
 import { jsxCode } from './jsx-code';
@@ -3846,6 +3846,156 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
   return edges;
 }
 
+/**
+ * A cangjie call the project resolution left unresolved resolves by the
+ * platform it is written in — the source-set model cjpm compiles with.
+ * The candidates are the same-FQN family in the caller's own package and
+ * in the packages the file imports (a project package, never a stdlib
+ * one). Which members a build sees is decided by the features:
+ *
+ *   caller in a platform file (its header names features F):
+ *     a specific whose features are a subset of F is in the caller's
+ *     build (the same platform, or a set the platform merges) — the call
+ *     binds it, the shadow over the common. No such specific, but a
+ *     common exists: the common compiles into every build, so the call
+ *     falls back to it — the exact case of a platform set using a name
+ *     only other platforms specialize. Neither: no edge — that call
+ *     would not link, and honest absence says so.
+ *
+ *   caller in a common or root file (no header): the build still selects
+ *     some platform, so the honest target is the whole family — every
+ *     specific is a possible binding, and the common is the platform-less
+ *     one. Those edges are the dispatch: which platform, which member.
+ */
+async function cangjiePlatformDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+  const edges: Edge[] = [];
+  const edgeSeen = new Set<string>();
+  const model = cangjieWorkspaceModel(ctx);
+  const featuresOf = new Map<string, string[]>();
+  const features = (filePath: string): string[] => {
+    let f = featuresOf.get(filePath);
+    if (f === undefined) {
+      f = cangjieEffectiveFeatures(filePath, ctx, model);
+      featuresOf.set(filePath, f);
+    }
+    return f;
+  };
+  const importsOf = new Map<string, string[]>();
+  const importPackages = (filePath: string): string[] => {
+    let list = importsOf.get(filePath);
+    if (list) return list;
+    const set = new Set<string>();
+    const text = ctx.readFile(filePath);
+    if (text) {
+      for (const m of text.matchAll(/^\s*import\s+([A-Za-z_]\w*(?:(?:::|\.)[A-Za-z_]\w*)*)/gm)) {
+        const path0 = m[1]!;
+        if (isCangjieStdlibPackage(path0)) continue;
+        set.add(path0);
+        const cut = Math.max(path0.lastIndexOf('::'), path0.lastIndexOf('.'));
+        if (cut > 0) set.add(path0.slice(0, cut));
+      }
+    }
+    list = [...set];
+    importsOf.set(filePath, list);
+    return list;
+  };
+
+  const ids: string[] = [];
+  let scanned = 0;
+  for (const n of queries.iterateNodesByKind('function')) {
+    if (++scanned % 4096 === 0) await onYield();
+    if (n.language === 'cangjie') ids.push(n.id);
+  }
+  if (ids.length === 0) return edges;
+
+  // The caller nodes by id, to read their package and file.
+  const nodesById = new Map<string, Node>();
+  for (const n of queries.iterateNodesByKind('function')) {
+    if (n.language === 'cangjie') nodesById.set(n.id, n);
+  }
+
+  for (const ref of queries.getUnresolvedReferencesFromNodes(ids, ['calls'])) {
+    if (!ref.filePath) continue;
+    const name = ref.referenceName;
+    if (!name || name.includes('.')) continue; // member calls: phase 2
+    const caller = nodesById.get(ref.fromNodeId);
+    if (!caller) continue;
+    // The caller's own package (qualifiedName `pkg::name`) plus the file's
+    // imported project packages — where the family can live.
+    const at = caller.qualifiedName.lastIndexOf('::');
+    const callerPkg = at > 0 ? caller.qualifiedName.slice(0, at) : null;
+    const packages = new Set<string>(importPackages(ref.filePath));
+    if (callerPkg) packages.add(callerPkg);
+    // Visibility gates the family exactly as the compiler does: private is
+    // the file's own, internal (the default) the package's own.
+    const visible = (cand: Node): boolean => {
+      if (cand.visibility === 'private') return cand.filePath === ref.filePath;
+      if (cand.visibility === 'public' || cand.visibility === 'protected') return true;
+      if (callerPkg === null) return false;
+      const candAt = cand.qualifiedName.lastIndexOf('::');
+      return candAt > 0 && cand.qualifiedName.slice(0, candAt) === callerPkg;
+    };
+    const family: Node[] = [];
+    for (const pkg of packages) {
+      for (const cand of queries.getNodesByQualifiedNameExact(`${pkg}::${name}`)) {
+        if (cand.language !== 'cangjie' || cand.id === caller.id || !visible(cand)) continue;
+        if (!family.some((f) => f.id === cand.id)) family.push(cand);
+      }
+    }
+    if (family.length === 0) continue;
+    // Only a multiplatform family is ours to resolve: a specific or common
+    // decorator, or a features header, marks it. Two plain declarations of
+    // one name are the resolver's ambiguity, deliberately unresolved, and
+    // a private or internal leak is barred above — never re-decided here.
+    const hasHeader = (f: Node): boolean => {
+      const lines = ctx.getFileLines?.(f.filePath) ?? ctx.readFile(f.filePath)?.split(/\r?\n/) ?? [];
+      return lines.slice(0, 20).some((l: string) => /^\s*features\s*\{/.test(l));
+    };
+    const marked = family.some(
+      (f) => (f.decorators ?? []).includes('specific') || (f.decorators ?? []).includes('common') || hasHeader(f)
+    );
+    if (!marked) continue;
+    const callerFeatures = features(ref.filePath);
+    const commons = family.filter((f) => !(f.decorators ?? []).includes('specific'));
+    const specifics = family.filter((f) => (f.decorators ?? []).includes('specific'));
+    const subset = (want: string[], have: string[]): boolean => want.every((w) => have.includes(w));
+    const inBuild = specifics.filter((f) => subset(features(f.filePath), callerFeatures));
+
+    const emit = (target: Node, extra: Record<string, unknown>): void => {
+      const key = `${ref.fromNodeId}>${target.id}`;
+      if (edgeSeen.has(key)) return;
+      edgeSeen.add(key);
+      edges.push({
+        source: ref.fromNodeId,
+        target: target.id,
+        kind: 'calls',
+        line: ref.line,
+        provenance: 'heuristic',
+        metadata: {
+          synthesizedBy: 'cangjie-platform-dispatch',
+          via: name,
+          callerFeatures,
+          memberFeatures: features(target.filePath),
+          ...extra,
+        },
+      });
+    };
+
+    if (callerFeatures.length > 0) {
+      // A platform caller: the shadow first, the common as the fallback.
+      if (inBuild.length > 0) {
+        for (const sp of inBuild) emit(sp, { shadow: true });
+      } else if (commons.length === 1) {
+        emit(commons[0]!, { fallback: true });
+      }
+    } else {
+      // A common or root caller: the whole family is the dispatch set.
+      for (const member of family) emit(member, {});
+    }
+  }
+  return edges;
+}
+
 async function fabricNativeImplEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
   const edges: Edge[] = [];
@@ -5894,6 +6044,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cangjieJavaNativeEdges', gate: (has) => has('cangjie') && has('java'), run: (q, c, y) => cangjieJavaNativeEdges(q, c, y) },
   { name: 'cangjieCommonSpecificEdges', gate: (has) => has('cangjie'), run: (q, c, y) => cangjieCommonSpecificEdges(q, c, y) },
   { name: 'cangjieStdlibEdges', gate: (has) => has('cangjie'), run: (q, c, y) => cangjieStdlibEdges(q, c, y) },
+  { name: 'cangjiePlatformDispatchEdges', gate: (has) => has('cangjie'), run: (q, c, y) => cangjiePlatformDispatchEdges(q, c, y) },
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },
