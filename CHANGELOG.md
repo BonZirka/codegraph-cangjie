@@ -66,6 +66,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 - Cangjie (仓颉) is now a supported language: `.cj` files are indexed with classes, structs, interfaces, enums, constructors, macro decorators and package-model imports, and calls resolve across files the way the language server does.
 - Cangjie's interop bridges are in the graph: `foreign func` and `foreign var` declarations link to their C/C++ definitions, `@Java["..."]` mirrors link to the Java classes they wrap, `@ObjCImpl` classes link to the ObjC interfaces they implement, and a Java class implementing an exported Cangjie interface links to it — with method-level dispatch across each bridge.
+- Cangjie's multiplatform source sets are in the graph: `common`/`specific` declarations pair across files with the feature trails each platform requires, and `cjpm.toml` feature tables merge across the module dependency graph — the pairing verified by fuzz over arbitrary feature and module DAGs, their composition included.
+- Cangjie's call sites resolve by the platform they are written in: a platform caller falls back to the common when no specific of its own exists, the same platform's specific shadows it, platform-less code dispatches to the whole family, and type pairings record their member-level merge (specialized, inherited, added).
+- Cangjie's standard library resolves from a table generated from the stdlib's own sources: an unresolved call matching an imported `std.*` package mints the symbol (48 packages, 208 functions, 873 types), constructors included, with ambiguous names left honestly unlinked.
 ### Fixes
 
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
