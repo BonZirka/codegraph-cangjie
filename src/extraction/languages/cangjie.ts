@@ -102,6 +102,25 @@ function isLocalDeclaration(node: SyntaxNode): boolean {
   return false;
 }
 
+/** The type a literal receiver carries — String for string literals, the
+ * numeric defaults for bare numbers, Bool for booleans. Suffixed and exotic
+ * literals return undefined and their calls stay unresolved, honestly. */
+function cangjieLiteralReceiverType(node: SyntaxNode): string | undefined {
+  switch (node.type) {
+    case 'string_literal':
+    case 'multiline_string_literal':
+      return 'String';
+    case 'integer_literal':
+      return 'Int64';
+    case 'float_literal':
+      return 'Float64';
+    case 'boolean_literal':
+      return 'Bool';
+    default:
+      return undefined;
+  }
+}
+
 /** A bare callee sits in a FIELDLESS `postfix_expression` wrapper — unwrap it. */
 function unwrapFieldlessPostfix(n: SyntaxNode | null): SyntaxNode | null {
   return n && n.type === 'postfix_expression' && n.namedChildCount === 1
@@ -238,6 +257,13 @@ function cangjieCalleeName(node: SyntaxNode, source: string): string | undefined
         // multi-dot field chain — so keep the whole path for the resolver
         // to walk package-prefix first.
         calleeName = `${getNodeText(receiver, source)}.${name}`;
+      } else if (receiver && cangjieLiteralReceiverType(receiver)) {
+        // A literal receiver (`"hi".hashCode()`, `1.toString()`): the
+        // literal's type is known at parse time, so encode the constructed
+        // form (`String().hashCode`) — the stdlib member table reads the
+        // receiver straight out of the reference, the same route a
+        // `Widget().tuned` call takes.
+        calleeName = `${cangjieLiteralReceiverType(receiver)}().${name}`;
       } else {
         // A longer chain (`a.b.m()`, `obj.m().n()`) or a package-qualified
         // path — drop the receiver and keep the member name, which

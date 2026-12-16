@@ -1108,6 +1108,10 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
         '    Int64.Max',
         '    let s = "hi"',
         '    s.hashCode()',
+        '    "abc".hashCode()',
+        '    1.toString()',
+        '    1.5.toString()',
+        '    true.toString()',
         '    ghost.unknown()',
         '}',
       ].join('\n'),
@@ -1128,6 +1132,16 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     expect(byVia.get('Int64.toString'), 'n.toString resolves').toBeDefined();
     // The literal receiver: `let s = "hi"` types `s` as String.
     expect(byVia.get('String.hashCode'), 's.hashCode resolves').toBeDefined();
+    // A literal receiver's type is known at parse time: the extractor
+    // encodes String().hashCode and the table answers with no binding.
+    const litHashCode = byVia.get('String.hashCode');
+    expect(litHashCode, '"abc".hashCode resolves').toBeDefined();
+    // Two call sites (the binding and the literal) share one edge: the
+    // caller-to-target pair dedupes.
+    expect(memberEdges.filter((e) => e.metadata?.via === 'String.hashCode').length).toBe(1);
+    expect(byVia.get('Int64.toString'), '1.toString resolves').toBeDefined();
+    expect(byVia.get('Float64.toString'), '1.5.toString resolves').toBeDefined();
+    expect(byVia.get('Bool.toString'), 'true.toString resolves').toBeDefined();
     // No receiver binding at all: ghost stays unresolved.
     expect(byVia.get('unknown'), 'no guess for ghost').toBeUndefined();
     expect(memberEdges.every((e) => (e.metadata?.receiver as string).length > 0)).toBe(true);
