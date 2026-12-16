@@ -1236,6 +1236,204 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     await cg.close();
   });
 
+  it('N*: the platform dispatch survives arbitrary module DAGs and redeclarations — fuzzed', async () => {
+    const mulberry32 = (a: number) => () => {
+      a |= 0; a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const closure = (roots: string[], mappings: Map<string, string[]>): string[] => {
+      const out = new Set<string>();
+      const walk = (f: string, seen: Set<string>): void => {
+        if (seen.has(f)) return;
+        seen.add(f);
+        out.add(f);
+        for (const m of mappings.get(f) ?? []) walk(m, seen);
+      };
+      for (const r of roots) walk(r, new Set());
+      return [...out].sort();
+    };
+
+    // The registry: m0 maps fa to fb, unreachable m3 maps fd to fb — the
+    // registry merges every module's tables, the build does not.
+    const registry = new Map<string, string[]>([
+      ['user.fa', ['user.fb']],
+      ['user.fd', ['user.fb']],
+    ]);
+    const HEADER_CHOICES: string[][] = [[], ['user.fa'], ['user.fb'], ['user.fc'], ['user.fa', 'user.fc']];
+
+    const shapes: number[] = [3, 11, 29, 57];
+    for (const seed of shapes) {
+      const rand = mulberry32(seed);
+      const hasM2 = rand() < 0.6;
+      const m2FromM0 = rand() < 0.5;
+      const m1ToM2 = rand() < 0.5;
+      // m1 always holds the family: at least two declarations, so the
+      // project resolver never pre-resolves the call (its ambiguity is
+      // what the dispatch owns).
+      const c1 = Math.floor(rand() * 3); // commons in m1: 0..2
+      const s1 = 1 + Math.floor(rand() * 3); // specifics in m1: 1..3
+      const m2Plain = rand() < 0.5; // m2's redeclaration: marked or plain
+      const c3 = 1 + Math.floor(rand() * 2); // commons in m3: 1..2
+      const callerHeader = HEADER_CHOICES[Math.floor(rand() * HEADER_CHOICES.length)]!;
+
+      // The declarations, per module: package, header, kind (plain | common
+      // | specific), for the oracle.
+      interface Decl { module: string; pkg: string; header: string[]; kind: 'plain' | 'common' | 'specific'; file: string }
+      const decls: Decl[] = [];
+      const files: Record<string, string> = {};
+      const addDecl = (d: Decl, index: number): void => {
+        const mod = `m${d.module === '' ? 0 : Number(d.module.slice(1))}`;
+        const body = [
+          d.header.length > 0 ? `features { ${d.header.join(', ')} }` : '',
+          `package ${d.pkg}`,
+          '',
+          `public ${d.kind === 'plain' ? '' : `${d.kind} `}func fam(): Unit { () }`,
+        ].filter((l) => l !== '');
+        d.file = `${mod}/src/fam${index}.cj`;
+        files[d.file] = body.join('\n');
+        decls.push(d);
+      };
+
+      // m0: the root, holding the caller and the reachable family in m1.
+      const m0Deps = ['m1'];
+      if (hasM2 && m2FromM0) m0Deps.push('m2');
+      files['cjpm.toml'] = [
+        '[package]',
+        'name = "main"',
+        '',
+        '[dependencies]',
+        'mp1 = { path = "m1" }',
+        ...(hasM2 && m2FromM0 ? ['mp2 = { path = "m2" }'] : []),
+        '',
+        '[[feature]]',
+        'name = "user.fa"',
+        'mapping = [ "user.fb" ]',
+      ].join('\n');
+      // The family in m1 (package mp1).
+      files['m1/cjpm.toml'] = [
+        '[package]',
+        'name = "mp1"',
+        '',
+        ...(m1ToM2 && hasM2 ? ['[dependencies]', 'mp2 = { path = "../m2" }'] : []),
+      ].join('\n');
+      let idx = 0;
+      for (let i = 0; i < c1; i++) addDecl({ module: 'm1', pkg: 'mp1', header: HEADER_CHOICES[Math.floor(rand() * HEADER_CHOICES.length)]!, kind: 'common', file: '' }, idx++);
+      for (let i = 0; i < s1; i++) addDecl({ module: 'm1', pkg: 'mp1', header: HEADER_CHOICES[Math.floor(rand() * HEADER_CHOICES.length)]!, kind: 'specific', file: '' }, idx++);
+      // m2: a second family member, sometimes plain (an ordinary
+      // redeclaration, still a binding when reachable).
+      if (hasM2) {
+        files['m2/cjpm.toml'] = ['[package]', 'name = "mp2"'].join('\n');
+        addDecl({ module: 'm2', pkg: 'mp2', header: m2Plain ? [] : ['user.fc'], kind: m2Plain ? 'plain' : 'specific', file: '' }, idx++);
+      }
+      // m3: a sibling with sources, never in m0's or m1's build.
+      files['m3/cjpm.toml'] = [
+        '[package]',
+        'name = "mp3"',
+        '',
+        '[[feature]]',
+        'name = "user.fd"',
+        'mapping = [ "user.fb" ]',
+      ].join('\n');
+      for (let i = 0; i < c3; i++) addDecl({ module: 'm3', pkg: 'mp3', header: [], kind: 'common', file: '' }, idx++);
+
+      // The callers: m0's with a header (the fallback/shadow rules), m1's
+      // without one (the dispatch set).
+      files['src/caller.cj'] = [
+        ...(callerHeader.length > 0 ? [`features { ${callerHeader.join(', ')} }`] : []),
+        'package main',
+        '',
+        'import mp1.*',
+        'import mp3.*',
+        ...(hasM2 ? ['import mp2.*'] : []),
+        '',
+        'func rootCaller(): Unit {',
+        '    fam()',
+        '}',
+      ].join('\n');
+      files['m1/src/caller.cj'] = [
+        'package mp1',
+        '',
+        ...(hasM2 ? ['import mp2.*', 'import mp3.*'] : ['import mp3.*']),
+        '',
+        'func depCaller(): Unit {',
+        '    fam()',
+        '}',
+      ].join('\n');
+
+      writeProject(files);
+      const cg = await indexOfProject();
+
+      // The oracle: the module DAG as generated, the build closures, the
+      // family per caller, and the pass's rules.
+      const depMap = new Map<string, string[]>([
+        ['', m0Deps],
+        ['m1', hasM2 && m1ToM2 ? ['m2'] : []],
+        ['m2', []],
+        ['m3', []],
+      ]);
+      const buildOf = (dir: string): Set<string> => {
+        const set = new Set<string>([dir]);
+        const queue = [dir];
+        while (queue.length > 0) {
+          const at = queue.shift()!;
+          for (const dep of depMap.get(at) ?? []) {
+            if (set.has(dep)) continue;
+            set.add(dep);
+            queue.push(dep);
+          }
+        }
+        return set;
+      };
+      const expectFor = (callerFile: string, callerPkg: string, callerModule: string, header: string[], imported: string[]) => {
+        const build = buildOf(callerModule);
+        const family = decls.filter(
+          (d) => (imported.includes(d.pkg) || d.pkg === callerPkg) && build.has(d.module === '' ? '' : d.module)
+        );
+        const callerF = closure(header, registry);
+        const commons = family.filter((d) => d.kind !== 'specific');
+        const specifics = family.filter((d) => d.kind === 'specific');
+        const out: Array<{ file: string; shadow?: boolean; fallback?: boolean }> = [];
+        if (callerF.length > 0) {
+          const shadows = specifics.filter((d) => closure(d.header, registry).every((f) => callerF.includes(f)));
+          if (shadows.length > 0) for (const sp of shadows) out.push({ file: sp.file, shadow: true });
+          else if (commons.length === 1) out.push({ file: commons[0]!.file, fallback: true });
+        } else {
+          for (const d of family) out.push({ file: d.file });
+        }
+        return out;
+      };
+      const m0Expect = expectFor('src/caller.cj', 'main', '', callerHeader, ['mp1', 'mp3', ...(hasM2 ? ['mp2'] : [])]);
+      const m1Expect = expectFor('m1/src/caller.cj', 'mp1', 'm1', [], hasM2 ? ['mp2', 'mp3'] : ['mp3']);
+
+      const check = (callerName: string, expected: Array<{ file: string; shadow?: boolean; fallback?: boolean }>) => {
+        const fn = cg.getNodesByKind('function').find((n) => n.name === callerName);
+        expect(fn, `seed ${seed}: ${callerName}`).toBeDefined();
+        const got = cg.getOutgoingEdges(fn!.id, ['calls']).filter((e) => e.metadata?.synthesizedBy === 'cangjie-platform-dispatch');
+        expect(got.length, `seed ${seed}: ${callerName} edge count`).toBe(expected.length);
+        for (const e of got) {
+          const target = cg.getNodesByKind('function').find((n) => n.id === e.target);
+          expect(target, `seed ${seed}: ${callerName} target`).toBeDefined();
+          // The headline: an unreachable module's declaration never binds.
+          expect(target!.filePath.startsWith('m3/'), `seed ${seed}: ${callerName} bound m3`).toBe(false);
+          if (hasM2 && !(callerName === 'rootCaller' ? m2FromM0 : m1ToM2)) {
+            expect(target!.filePath.startsWith('m2/'), `seed ${seed}: ${callerName} bound unreachable m2`).toBe(false);
+          }
+          const exp = expected.find((x) => x.file === target!.filePath);
+          expect(exp, `seed ${seed}: ${callerName} -> ${target!.filePath}`).toBeDefined();
+          if (exp!.shadow) expect(e.metadata?.shadow, `seed ${seed}: ${target!.filePath} shadow`).toBe(true);
+          if (exp!.fallback) expect(e.metadata?.fallback, `seed ${seed}: ${target!.filePath} fallback`).toBe(true);
+          if (!exp!.shadow) expect(e.metadata?.shadow).toBeUndefined();
+          if (!exp!.fallback) expect(e.metadata?.fallback).toBeUndefined();
+        }
+      };
+      check('rootCaller', m0Expect);
+      check('depCaller', m1Expect);
+      await cg.close();
+    }
+  });
+
   it('a specific whose feature no source set declares still pairs modifier-only (no cjpm.toml)', async () => {
     writeProject({
       'src/Common.cj': [

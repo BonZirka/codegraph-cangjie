@@ -30,8 +30,14 @@ import { escapesRoot } from '../utils';
 export interface CangjieWorkspaceFeatures {
   /** Feature id → the features it expands to, merged across every module. */
   mappings: Map<string, string[]>;
-  /** The manifests read, as project-relative paths, with their package names. */
-  modules: Array<{ path: string; name: string | null }>;
+  /**
+   * The manifests read, with their package names, their project-relative
+   * module directories, and the dependency paths each one builds against
+   * (resolved to module directories, escapes already filtered). A module
+   * is in a caller's build iff it is the caller's own or the dependency
+   * closure reaches it — the dispatch resolves in that set alone.
+   */
+  modules: Array<{ path: string; name: string | null; dir: string; deps: string[] }>;
 }
 
 interface CjpmModule {
@@ -127,6 +133,7 @@ export function loadCangjieWorkspaceFeatures(
   cangjieFiles: Iterable<string>
 ): CangjieWorkspaceFeatures | null {
   const result: CangjieWorkspaceFeatures = { mappings: new Map(), modules: [] };
+  const depsByDir = new Map<string, string[]>();
   // Every directory a cangjie file lives in, and its ancestors: the candidate
   // module roots. A cluster without a root manifest is found this way.
   const candidateDirs = new Set<string>(['']);
@@ -155,7 +162,8 @@ export function loadCangjieWorkspaceFeatures(
       continue;
     }
     const mod = parseCjpmToml(text);
-    result.modules.push({ path: manifestRel, name: mod.name });
+    result.modules.push({ path: manifestRel, name: mod.name, dir, deps: [] });
+    if (!depsByDir.has(dir)) depsByDir.set(dir, []);
     for (const [id, mapping] of mod.features) {
       const existing = result.mappings.get(id);
       if (existing) {
@@ -169,8 +177,10 @@ export function loadCangjieWorkspaceFeatures(
     for (const dep of mod.depPaths) {
       const rel = dir ? path.posix.normalize(`${dir}/${dep}`) : path.posix.normalize(dep);
       if (rel.startsWith('..') || escapesRoot(rel)) continue;
+      depsByDir.get(dir)!.push(rel);
       if (!probed.has(rel)) queue.push(rel);
     }
   }
+  for (const m of result.modules) m.deps = depsByDir.get(m.dir) ?? [];
   return result.modules.length > 0 ? result : null;
 }

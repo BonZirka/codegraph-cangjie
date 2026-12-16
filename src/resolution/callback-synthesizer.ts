@@ -3914,6 +3914,42 @@ async function cangjiePlatformDispatchEdges(queries: QueryBuilder, ctx: Resoluti
     if (n.language === 'cangjie') nodesById.set(n.id, n);
   }
 
+  // A file's module, and the modules its build holds. A module is in a
+  // caller's build iff it is the caller's own or the dependency closure
+  // reaches it — a sibling with sources is a valid standalone module but
+  // not part of this build, so its declarations never bind this caller's
+  // imports. Without a workspace model there are no module boundaries and
+  // every family member stands as written.
+  const moduleDirs: string[] = model ? model.modules.map((m) => m.dir) : [];
+  const depsByDir = new Map<string, string[]>();
+  if (model) for (const m of model.modules) depsByDir.set(m.dir, m.deps);
+  const moduleOf = (filePath: string): string | null => {
+    let best: string | null = null;
+    for (const dir of moduleDirs) {
+      if (dir === '' || filePath.startsWith(`${dir}/`)) {
+        if (best === null || dir.length > best.length) best = dir;
+      }
+    }
+    return best;
+  };
+  const closureCache = new Map<string, Set<string>>();
+  const buildOf = (dir: string): Set<string> => {
+    let set = closureCache.get(dir);
+    if (set) return set;
+    set = new Set<string>([dir]);
+    const queue = [dir];
+    while (queue.length > 0) {
+      const at = queue.shift()!;
+      for (const dep of depsByDir.get(at) ?? []) {
+        if (set.has(dep)) continue;
+        set.add(dep);
+        queue.push(dep);
+      }
+    }
+    closureCache.set(dir, set);
+    return set;
+  };
+
   for (const ref of queries.getUnresolvedReferencesFromNodes(ids, ['calls'])) {
     if (!ref.filePath) continue;
     const name = ref.referenceName;
@@ -3936,9 +3972,19 @@ async function cangjiePlatformDispatchEdges(queries: QueryBuilder, ctx: Resoluti
       return candAt > 0 && cand.qualifiedName.slice(0, candAt) === callerPkg;
     };
     const family: Node[] = [];
+    // The caller's build decides which modules' declarations can bind. A
+    // caller outside every module (a stray file beside a workspace) keeps
+    // the plain single-project behavior; a candidate outside every module
+    // of a workspace build never binds one.
+    const callerModule = moduleDirs.length > 0 ? moduleOf(ref.filePath) : null;
+    const build = callerModule !== null ? buildOf(callerModule) : null;
     for (const pkg of packages) {
       for (const cand of queries.getNodesByQualifiedNameExact(`${pkg}::${name}`)) {
         if (cand.language !== 'cangjie' || cand.id === caller.id || !visible(cand)) continue;
+        if (build !== null) {
+          const candModule = moduleOf(cand.filePath);
+          if (candModule === null || !build.has(candModule)) continue;
+        }
         if (!family.some((f) => f.id === cand.id)) family.push(cand);
       }
     }
