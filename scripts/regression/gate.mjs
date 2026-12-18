@@ -97,6 +97,18 @@ const REAL_FILES = [
     sha256: '8b94a4531ba6adc8d1340c4ae8bf5d0add76c7aff7811320e1422659a290386d',
   },
   {
+    project: 'real/cangjie-core-print',
+    why: "the cangjie language lands: the stdlib's own print.cj pins top-level funcs (println, print) and the extend members the builtin types carry",
+    url: 'https://raw.githubusercontent.com/cangjielanguage/cangjie_runtime/main/stdlib/libs/std/core/print.cj',
+    sha256: '2b8cc02109ac996f28119d96233c8f93c3fa5745c86cda2b48f771359c5a3002',
+  },
+  {
+    project: 'real/cangjie-array-list',
+    why: "the stdlib's ArrayList: props, statics and generic members - the member surface the stdlib table mirrors, pinned so extraction cannot drift",
+    url: 'https://raw.githubusercontent.com/cangjielanguage/cangjie_runtime/main/stdlib/libs/std/collection/array_list.cj',
+    sha256: '2641740d02f7007dc45790003eaef795d82d8de71bdd602f121d57ed91817867',
+  },
+  {
     project: 'real/rustfmt-imports-granularity',
     why: "rustfmt's import tests: Rust `use`s whose paths start with the names they bring in (`use a::{d, e, b, a, f};`), which hung reference resolution",
     url: 'https://raw.githubusercontent.com/rust-lang/rustfmt/2105c0021af8129eec928dae7590c6f32a99a852/tests/source/imports/imports_granularity_crate.rs',
