@@ -2,13 +2,11 @@
 
 `src/extraction/wasm/tree-sitter-cangjie.wasm` is built from
 [ide4cj/tree-sitter-cangjie](https://github.com/ide4cj/tree-sitter-cangjie)
-[ide4cj/tree-sitter-cangjie](https://github.com/ide4cj/tree-sitter-cangjie)
-(MIT) at master `60e23b83a` **plus the collected commit** on the
-`codegraph-absorbed` branch (`5bfa27059`, proposed upstream as
-[ide4cj/tree-sitter-cangjie#12](https://github.com/ide4cj/tree-sitter-cangjie/pull/12))
-**plus one further local commit** (`cc8795dad`: modifiers may precede
-`foreign` in a foreign declaration — `public foreign class JString`,
-the Java mirrors' spelling, parsed with an ERROR node before):
+(MIT) at master — everything proposed upstream has landed: PR #12 (the
+editor alignment and codegraph compatibility collection, `2bcb6df1e`)
+and PR #13 (`d276fa8f5`: modifiers may precede `foreign` in a foreign
+declaration — `public foreign class JString`, the Java mirrors'
+spelling, parsed with an ERROR node before):
 the `super_or_interface` node is renamed **`superclass`** (shape-neutral, the
 Swift spelling the shared extractInheritance list already handles, so
 `class C <: Base & Iface` extraction needs no cangjie entry in codegraph),
