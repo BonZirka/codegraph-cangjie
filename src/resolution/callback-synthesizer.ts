@@ -3872,30 +3872,40 @@ async function cangjieStdlibEdges(queries: QueryBuilder, ctx: ResolutionContext,
   const receiverType = (recv: string, filePath: string, line: number, caller: Node): string | null => {
     const ctor = /^([A-Za-z_]\w*)\(/.exec(recv);
     if (ctor) return ctor[1]!;
-    const lines = ctx.getFileLines?.(filePath) ?? ctx.readFile(filePath)?.split(/\r?\n/) ?? [];
-    if (lines.length === 0) return null;
-    const esc = recv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const declRe = new RegExp(`(?:let\\s+|var\\s+)?\\b${esc}\\s*:\\s*([A-Za-z_][\\w.]*)`);
-    const initRe = new RegExp(`(?:let\\s+|var\\s+)?\\b${esc}\\s*=\\s*([A-Za-z_][\\w]*)`);
+    // The definition-site binding first: the caller's own parameter list, as
+    // the extractor recorded it in the signature — immune to call-site named
+    // arguments (`register(name: other)`) and to body noise. A local that
+    // shadows the param wins, so every body binding below is `let`/`var`
+    // prefixed: a plain re-assignment rebinds nothing.
     let type: string | null = null;
+    const esc = recv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const param = new RegExp(`\\b${esc}\\s*!?\\s*:\\s*([A-Za-z_][\\w.]*)`).exec(caller.signature ?? '');
+    if (param) type = param[1]!;
+    const lines = ctx.getFileLines?.(filePath) ?? ctx.readFile(filePath)?.split(/\r?\n/) ?? [];
+    const declRe = new RegExp(`\\b(?:let|var)\\s+${esc}\\s*:\\s*([A-Za-z_][\\w.]*)`);
+    const initRe = new RegExp(`\\b(?:let|var)\\s+${esc}\\s*=\\s*([A-Za-z_][\\w]*)`);
+    const anyInitRe = new RegExp(`\\b(?:let|var)\\s+${esc}\\s*=`);
     for (let i = Math.max(0, caller.startLine - 1); i < Math.min(lines.length, line); i++) {
-      const line = lines[i]!;
-      const d = declRe.exec(line);
+      const text = lines[i]!;
+      const d = declRe.exec(text);
       if (d) {
         type = d[1]!;
         continue;
       }
-      const v = initRe.exec(line);
+      const v = initRe.exec(text);
       if (v) {
         type = v[1]!;
         continue;
       }
-      if (/\b(?:let|var)\s/.test(line) && new RegExp(`\\b${esc}\\s*=`).test(line)) {
-        const lit = /=\s*(.+?)\s*$/.exec(line)?.[1] ?? '';
+      if (anyInitRe.test(text)) {
+        const lit = /=\s*(.+?)\s*$/.exec(text)?.[1] ?? '';
         if (/^\d+\.\d/.test(lit)) type = 'Float64';
         else if (/^\d+/.test(lit)) type = 'Int64';
         else if (/^"/.test(lit)) type = 'String';
         else if (/^(true|false)\b/.test(lit)) type = 'Bool';
+        // A shadowing binding we cannot type (a call result, a copy of
+        // another value) leaves nothing to stand on: no guessed type.
+        else type = null;
       }
     }
     if (type) return type;

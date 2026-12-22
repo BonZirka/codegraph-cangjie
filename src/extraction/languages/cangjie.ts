@@ -394,14 +394,19 @@ export const cangjieExtractor: LanguageExtractor = {
         if (!macroName) continue;
         // A decorator with a string argument names its interop target —
         // `@Java["java.lang.String"]` pairs the mirror with that class.
-        // Surface the pair key (`Java:java.lang.String`); an argument-less
-        // decorator keeps its bare name.
-        const literal = child.namedChildren.find((c) => c.type === 'macro_attribute_body')
-          ?.namedChildren.find((c) => c.type === 'postfix_expression')
+        // Surface the pair key (`Java:java.lang.String`); any other
+        // argument rides with its text too — `@When[os == "linux"]` and
+        // `@Macro[Showcase]` become `When:os == "linux"` and
+        // `Macro:Showcase`, the conditional-compilation gating queryable;
+        // an argument-less decorator keeps its bare name.
+        const body = child.namedChildren.find((c) => c.type === 'macro_attribute_body');
+        const literal = body?.namedChildren.find((c) => c.type === 'postfix_expression')
           ?.namedChildren.find((c) => c.type === 'string_literal');
         if (literal) {
           const arg = literal.text.replace(/^"|"$/g, '');
           names.push(`${macroName.text}:${arg}`);
+        } else if (body && body.text.trim()) {
+          names.push(`${macroName.text}:${body.text.trim().replace(/^\[/, '').replace(/\]$/, '')}`);
         } else {
           names.push(macroName.text);
         }

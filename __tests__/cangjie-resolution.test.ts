@@ -1043,6 +1043,46 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     }
   });
 
+  it('N*: a param-typed receiver resolves from the signature and call-site named arguments cannot poison it; macro decorators carry their arguments', async () => {
+    writeProject({
+      'src/main.cj': [
+        'import std.collection.*',
+        '',
+        'package app',
+        '',
+        '@When[os == "linux"]',
+        'func linuxOnly(): Unit { () }',
+        '',
+        '@Macro[Showcase]',
+        'public func macroed(): Unit { () }',
+        '',
+        'func sink(label: ArrayList<Int64>): Unit { () }',
+        '',
+        'func useParam(items: ArrayList<Int64>): Unit {',
+        '    sink(label: items)',
+        '    items.add(2)',
+        '}',
+      ].join('\n'),
+    });
+    const cg = await indexOfProject();
+    // The param receiver binds from the definition-site signature: the
+    // named-argument call `sink(label: items)` in the body never reaches
+    // the inference, so the param type stands.
+    const useParam = cg.getNodesByKind('function').find((n) => n.name === 'useParam');
+    expect(useParam, 'useParam exists').toBeDefined();
+    const edges = cg.getOutgoingEdges(useParam!.id, ['calls']).filter((e) => e.metadata?.synthesizedBy === 'cangjie-stdlib');
+    expect(edges.length, 'the param call resolves').toBe(1);
+    expect(edges[0]!.metadata?.via).toBe('ArrayList.add');
+    expect(edges[0]!.metadata?.receiver).toBe('ArrayList');
+    // The conditional-compilation and macro-invocation arguments ride the
+    // decorators with their text.
+    const linux = cg.getNodesByKind('function').find((n) => n.name === 'linuxOnly');
+    expect(linux?.decorators).toContain('When:os == "linux"');
+    const macroed = cg.getNodesByKind('function').find((n) => n.name === 'macroed');
+    expect(macroed?.decorators).toContain('Macro:Showcase');
+    await cg.close();
+  });
+
   it('N*: stdlib calls resolve through the table read from the stdlib sources', async () => {
     writeProject({
       'src/main.cj': [
@@ -1100,6 +1140,13 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
         '',
         'package app',
         '',
+        'func sink(label: ArrayList<Int64>): Unit { () }',
+        '',
+        'func useParam(items: ArrayList<Int64>): Unit {',
+        '    sink(label: items)',
+        '    items.add(2)',
+        '}',
+        '',
         'func build(): Unit {',
         '    let a = ArrayList<Int64>()',
         '    a.add(1)',
@@ -1130,6 +1177,15 @@ describe('Cangjie import semantics (cjls imports_test parity)', () => {
     // The annotated receiver: `let n: Int64 = 5` - and the builtin's own
     // extends land in std.core, no import needed.
     expect(byVia.get('Int64.toString'), 'n.toString resolves').toBeDefined();
+    // The param receiver: the definition-site signature binds `items`, and
+    // a call-site named argument (`sink(label: items)`) cannot poison it —
+    // the binding comes from the signature, not the body text.
+    const useParam = cg.getNodesByKind('function').find((n) => n.name === 'useParam');
+    expect(useParam, 'useParam exists').toBeDefined();
+    const paramEdges = cg.getOutgoingEdges(useParam!.id, ['calls']).filter((e) => e.metadata?.synthesizedBy === 'cangjie-stdlib' && e.metadata?.receiver);
+    expect(paramEdges.length, 'the param call resolves once').toBe(1);
+    expect(paramEdges[0]!.metadata?.via).toBe('ArrayList.add');
+    expect(paramEdges[0]!.metadata?.receiver).toBe('ArrayList');
     // The literal receiver: `let s = "hi"` types `s` as String.
     expect(byVia.get('String.hashCode'), 's.hashCode resolves').toBeDefined();
     // A literal receiver's type is known at parse time: the extractor
